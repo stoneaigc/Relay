@@ -456,7 +456,11 @@ fn is_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
     ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
-/// 优先返回内联 PEM,其次读取指定文件;两者都为空则报错。
+/// 优先返回内联值,其次读取指定文件;两者都为空则报错。
+///
+/// 这条消息会同时用于支付宝的 PEM 密钥和碳基圈/爱猹收的 API Key,
+/// 所以只说"注入凭据 + 可用文件挂载",不写死 PEM —— 否则查 API Key 的人会被
+/// "注入 PEM"这句误导一半天。
 fn read_key_material(inline: &str, file: &str, label: &str) -> anyhow::Result<String> {
     let inline = inline.trim();
     if !inline.is_empty() {
@@ -464,7 +468,10 @@ fn read_key_material(inline: &str, file: &str, label: &str) -> anyhow::Result<St
     }
     let path = file.trim();
     if path.is_empty() {
-        anyhow::bail!("{label}未配置:请通过环境变量 RELAY_PAYMENT__* 注入 PEM,或配置文件路径");
+        anyhow::bail!(
+            "{label}未配置:请通过环境变量 RELAY_PAYMENT__* 注入(多行 PEM 需保留换行),\
+             或用对应的 *_file 指向挂载文件"
+        );
     }
     std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("读取{label}文件失败({path}): {e}"))

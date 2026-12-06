@@ -28,6 +28,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
 
@@ -389,6 +390,252 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+// ============================================================
+// 接入自检(预留):上线时填完凭据先跑这一遍,再打开 payment.enabled
+// ============================================================
+//
+// 这套逻辑刻意做成**纯函数**:网络请求留在端点层(admin::opcpay_readiness),
+// 这里只负责把 `GET /capabilities` + `GET /product` 的响应和本地套餐映射
+// 合成一句"现在能不能开卖、不能的话卡在哪"。好处是没有任何凭据也能单测。
+//
+// 之所以需要它:该通道的档位与价格**在支付宝/控制台侧配置**,本地只存一个
+// `plan_id -> sku_id` 映射。上线前最容易出的事故是——映射写错编号、价格改了
+// 没同步、收费状态还在审核中。这三种都不会在启动时报错,只会表现为
+// "用户付了钱但价格不对"或"点了支付没反应",所以必须有一道主动核对。
+
+/// 本地套餐在自检里需要的最小信息(不依赖 storage 的结构体)。
+#[derive(Debug, Clone)]
+pub struct LocalPlan {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub price_cents: i64,
+}
+
+/// 渠道侧一个可售档位的摘要(来自 `GET /product` 的 `charging_options[]`)。
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelSku {
+    pub sku_id: String,
+    pub display_name: String,
+    /// 渠道返回的原始金额字符串(如 `"19.90"`),原样保留便于人眼核对。
+    pub price: String,
+    /// 解析后的分;解析不了时为 None(不猜成 0)。
+    pub price_cents: Option<i64>,
+    pub billing_mode: String,
+    pub entitlement_rule: String,
+}
+
+/// 一人付接入自检结论。
+#[derive(Debug, Clone, Serialize)]
+pub struct OpcpayReadiness {
+    /// 是否满足对外开卖的完整条件(blockers 为空)。
+    pub ready: bool,
+    pub api_version: Option<String>,
+    pub project_name: Option<String>,
+    /// 项目收费状态:`ENABLED` 才允许新增购买。
+    pub capability_status: String,
+    /// 收费模式:`ONE_TIME` / `ONE_TIME_DURATION` / `QUANTITY`。
+    pub billing_mode: String,
+    /// 渠道当前可售档位。
+    pub channel_skus: Vec<ChannelSku>,
+    /// 已正确映射的套餐(`套餐名 → sku_id`),给人看。
+    pub mapped_plans: Vec<String>,
+    /// 本地启用但没映射 SKU 的套餐名 —— 这些套餐下单会被拒。
+    pub unmapped_plans: Vec<String>,
+    /// 渠道有档位、本地却没映射的 SKU —— 用户买得到但发不了货。
+    pub orphan_skus: Vec<String>,
+    /// 阻断项,人类可读;任一非空即 ready=false。
+    pub blockers: Vec<String>,
+}
+
+/// 把能力/套餐响应与本地映射合成自检结论。
+pub fn assess_readiness(
+    capabilities: &Value,
+    product: &Value,
+    plans: &[LocalPlan],
+    cfg: &PaymentConfig,
+) -> OpcpayReadiness {
+    let mut blockers: Vec<String> = Vec::new();
+
+    let api_version = capabilities
+        .get("api_version")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    // 购买入口与回调是硬前提:缺任何一个,这条通道都不成立。
+    let has_purchase = capabilities
+        .pointer("/capabilities/purchase_entry")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !has_purchase {
+        blockers.push(
+            "渠道未开放购买入口能力(capabilities.purchase_entry=false),无法下单".to_string(),
+        );
+    }
+    let has_webhook = capabilities
+        .pointer("/capabilities/webhooks")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !has_webhook {
+        // 该渠道没有 check_paid 兜底,回调不通就等于永远不到账。
+        blockers.push(
+            "渠道未开放回调能力(capabilities.webhooks=false),付款后无法自动到账".to_string(),
+        );
+    }
+
+    let capability_status = product
+        .get("capability_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if capability_status != "ENABLED" {
+        blockers.push(format!(
+            "项目收费状态为 `{capability_status}`(需在碳基圈控制台完成收费配置并审核通过)"
+        ));
+    }
+    let billing_mode = product
+        .get("billing_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let project_name = product
+        .get("product_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let channel_skus: Vec<ChannelSku> = product
+        .get("charging_options")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(sku_from_value).collect())
+        .unwrap_or_default();
+    if channel_skus.is_empty() {
+        blockers.push(
+            "渠道侧还没有可售套餐(charging_options 为空),请先在支付宝侧建好档位".to_string(),
+        );
+    }
+
+    // 本地套餐覆盖率:启用中的套餐必须都能落到一个真实存在的档位。
+    let enabled: Vec<&LocalPlan> = plans.iter().filter(|p| p.enabled).collect();
+    if enabled.is_empty() {
+        blockers.push("本地没有启用的套餐,渠道就绪也没有可卖的东西".to_string());
+    }
+    let mut mapped_plans = Vec::new();
+    let mut unmapped_plans = Vec::new();
+    let mut mapped_skus: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &enabled {
+        let Some(sku) = cfg.opcpay_sku_for(Some(&p.id)).filter(|s| !s.trim().is_empty()) else {
+            unmapped_plans.push(p.name.clone());
+            continue;
+        };
+        mapped_plans.push(format!("{} → {sku}", p.name));
+        mapped_skus.insert(sku.clone());
+        match channel_skus.iter().find(|s| s.sku_id == sku) {
+            None => blockers.push(format!(
+                "套餐「{}」映射的 SKU `{sku}` 在渠道侧不存在(档位可能改了编号)",
+                p.name
+            )),
+            Some(s) => {
+                if let Some(cents) = s.price_cents {
+                    if cents != p.price_cents {
+                        // 该通道金额由档位决定且回调不回传金额,价格错位事后无法纠正。
+                        blockers.push(format!(
+                            "套餐「{}」本地价 {} 元,渠道档位 `{sku}` 为 {} 元 —— 不一致,用户会按后者付款",
+                            p.name,
+                            fen_str(p.price_cents),
+                            s.price
+                        ));
+                    }
+                } else {
+                    blockers.push(format!(
+                        "渠道档位 `{sku}` 的金额 `{}` 无法解析,无法核对价格",
+                        s.price
+                    ));
+                }
+            }
+        }
+    }
+    if !unmapped_plans.is_empty() {
+        blockers.push(format!(
+            "{} 个启用套餐没映射 SKU(这些套餐下单会被直接拒绝):{}",
+            unmapped_plans.len(),
+            unmapped_plans.join("、")
+        ));
+    }
+    let orphan_skus: Vec<String> = channel_skus
+        .iter()
+        .filter(|s| !mapped_skus.contains(&s.sku_id))
+        .map(|s| s.sku_id.clone())
+        .collect();
+
+    // 回调地址:不注册就不会投递;地址不合规会被服务端直接拒。
+    let notify = cfg
+        .opcpay_webhook_url()
+        .or_else(|| {
+            let u = cfg.notify_url.trim().to_string();
+            (!u.is_empty()).then_some(u)
+        })
+        .unwrap_or_default();
+    if notify.is_empty() {
+        blockers.push(
+            "未配置 opcpay_site_url / notify_url,渠道无法投递回调(订单不会自动到账)".to_string(),
+        );
+    } else if let Err(e) = cfg.validate_opcpay_public_url(&notify) {
+        blockers.push(format!("回调地址不合规,注册会被服务端拒绝: {e}"));
+    }
+
+    OpcpayReadiness {
+        ready: blockers.is_empty(),
+        api_version,
+        project_name,
+        capability_status,
+        billing_mode,
+        channel_skus,
+        mapped_plans,
+        unmapped_plans,
+        orphan_skus,
+        blockers,
+    }
+}
+
+/// 从 `charging_options[]` 的一个元素构造档位摘要;缺 `sku_id` 的条目直接丢弃
+/// (渠道会新增扩展字段,但档位没有编号就无法映射,留着只会误导)。
+fn sku_from_value(v: &Value) -> Option<ChannelSku> {
+    let sku_id = v.get("sku_id").and_then(|s| s.as_str())?.trim().to_string();
+    if sku_id.is_empty() {
+        return None;
+    }
+    let price = v.get("price").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    Some(ChannelSku {
+        sku_id,
+        display_name: v
+            .get("display_name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        price_cents: yuan_to_fen(&price),
+        price,
+        billing_mode: v
+            .get("billing_mode")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        entitlement_rule: v
+            .get("entitlement_rule")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+/// 分转元,整数运算(与支付宝渠道同一套口径,不做浮点)。
+fn fen_str(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,5 +887,146 @@ mod tests {
         // 未回传时不阻断:sku_id 已锁定档位,这里防的是配置漂移而非伪造。
         verify_channel_price(1990, &json!({ "status": "READY" }))
             .expect("未回传价格时不应阻断下单");
+    }
+
+    // ---- 接入自检 ----
+
+    fn ready_caps() -> Value {
+        json!({
+            "api_version": "1.1",
+            "provider_configured": true,
+            "capabilities": { "purchase_entry": true, "webhooks": true },
+            "webhook_events": ["entitlement.observed", "entitlement.updated"],
+            "limitations": []
+        })
+    }
+
+    fn ready_product() -> Value {
+        json!({
+            "capability_status": "ENABLED",
+            "billing_mode": "ONE_TIME",
+            "product_name": "Relay 额度包",
+            "charging_options": [
+                { "sku_id": "sku_basic", "display_name": "基础版", "billing_mode": "ONE_TIME",
+                  "price": "19.90", "currency": "CNY", "price_version": 1,
+                  "entitlement_rule": "PERPETUAL" },
+                { "sku_id": "sku_pro", "display_name": "专业版", "billing_mode": "ONE_TIME",
+                  "price": "99.00", "currency": "CNY", "price_version": 1,
+                  "entitlement_rule": "PERPETUAL" }
+            ]
+        })
+    }
+
+    fn plans_two() -> Vec<LocalPlan> {
+        vec![
+            LocalPlan { id: "plan-basic".into(), name: "基础版".into(), enabled: true, price_cents: 1990 },
+            LocalPlan { id: "plan-pro".into(), name: "专业版".into(), enabled: true, price_cents: 9900 },
+        ]
+    }
+
+    /// 自检用的配置:套餐映射齐、回调地址合规(与 site_url 同域)。
+    fn sku_cfg() -> PaymentConfig {
+        let mut cfg = test_config();
+        cfg.opcpay_site_url = "https://relay.example.com".into();
+        cfg.opcpay_skus.insert("plan-basic".into(), "sku_basic".into());
+        cfg.opcpay_skus.insert("plan-pro".into(), "sku_pro".into());
+        cfg
+    }
+
+    #[test]
+    fn readiness_is_green_when_mapping_and_price_match() {
+        let r = assess_readiness(&ready_caps(), &ready_product(), &plans_two(), &sku_cfg());
+        assert!(r.ready, "全部对齐时应可开卖,blockers={:?}", r.blockers);
+        assert_eq!(r.capability_status, "ENABLED");
+        assert_eq!(r.api_version.as_deref(), Some("1.1"));
+        assert_eq!(r.channel_skus.len(), 2);
+        assert_eq!(r.channel_skus[0].price_cents, Some(1990));
+        assert_eq!(r.mapped_plans.len(), 2);
+        assert!(r.unmapped_plans.is_empty());
+        assert!(r.orphan_skus.is_empty());
+    }
+
+    #[test]
+    fn readiness_blocks_unreviewed_status_and_price_drift() {
+        let mut product = ready_product();
+        product["capability_status"] = json!("PENDING");
+        product["charging_options"][0]["price"] = json!("29.90");
+        let r = assess_readiness(&ready_caps(), &product, &plans_two(), &sku_cfg());
+        assert!(!r.ready);
+        let text = r.blockers.join("\n");
+        assert!(text.contains("PENDING"), "{text}");
+        // 本地 19.90、渠道 29.90:用户会按后者付款,必须拦下。
+        assert!(text.contains("不一致"), "{text}");
+    }
+
+    #[test]
+    fn readiness_blocks_unknown_sku_and_unmapped_plan() {
+        let mut cfg = sku_cfg();
+        cfg.opcpay_skus.insert("plan-basic".into(), "sku_gone".into());
+        let mut plans = plans_two();
+        plans.push(LocalPlan {
+            id: "plan-lite".into(),
+            name: "轻量版".into(),
+            enabled: true,
+            price_cents: 990,
+        });
+        let r = assess_readiness(&ready_caps(), &ready_product(), &plans, &cfg);
+        assert!(!r.ready);
+        let text = r.blockers.join("\n");
+        assert!(text.contains("sku_gone") && text.contains("不存在"), "{text}");
+        assert!(text.contains("轻量版"), "{text}");
+        assert_eq!(r.unmapped_plans, vec!["轻量版".to_string()]);
+    }
+
+    #[test]
+    fn readiness_blocks_missing_capabilities_and_webhook_url() {
+        let caps = json!({
+            "api_version": "1.1",
+            "capabilities": { "purchase_entry": false, "webhooks": false }
+        });
+        let mut cfg = sku_cfg();
+        cfg.notify_url = String::new();
+        cfg.opcpay_site_url = String::new();
+        let r = assess_readiness(&caps, &ready_product(), &plans_two(), &cfg);
+        assert!(!r.ready);
+        let text = r.blockers.join("\n");
+        assert!(text.contains("购买入口"), "{text}");
+        assert!(text.contains("未配置 opcpay_site_url"), "{text}");
+    }
+
+    #[test]
+    fn readiness_reports_orphan_skus_for_manual_confirmation() {
+        // 渠道有档位、本地没映射:用户买得到却发不了货,只提示不阻断
+        // (档位可能是历史废弃的,硬拦会让人没法上线)。
+        let mut cfg = sku_cfg();
+        cfg.opcpay_skus.remove("plan-pro");
+        let r = assess_readiness(&ready_caps(), &ready_product(), &plans_two(), &cfg);
+        assert!(r.orphan_skus.contains(&"sku_pro".to_string()));
+        assert!(r.unmapped_plans.contains(&"专业版".to_string()));
+        assert!(!r.ready, "未映射的启用套餐本身就要阻断");
+    }
+
+    #[test]
+    fn readiness_rejects_unparsable_channel_price() {
+        let mut product = ready_product();
+        product["charging_options"][0]["price"] = json!("面议");
+        let r = assess_readiness(&ready_caps(), &product, &plans_two(), &sku_cfg());
+        assert!(!r.ready);
+        assert!(r.blockers.join("\n").contains("无法解析"));
+    }
+
+    #[test]
+    fn readiness_flags_disabled_local_plans_only_as_unmapped_when_enabled() {
+        // 停用的套餐不参与自检,否则会把"已下架"误报成"漏映射"。
+        let plans = vec![LocalPlan {
+            id: "plan-old".into(),
+            name: "历史版".into(),
+            enabled: false,
+            price_cents: 100,
+        }];
+        let r = assess_readiness(&ready_caps(), &ready_product(), &plans, &sku_cfg());
+        assert!(r.unmapped_plans.is_empty(), "停用套餐不该出现在漏映射里");
+        // 但没有启用套餐本身就是阻断项。
+        assert!(r.blockers.join("\n").contains("本地没有启用的套餐"));
     }
 }

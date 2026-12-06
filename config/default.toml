@@ -152,6 +152,26 @@ sandbox = true
 #   plan-basic = "sku_xxxxxxxx"
 #   plan-pro   = "sku_yyyyyyyy"
 # 映射缺失时对应套餐会拒绝下单——宁可下单失败,也不能让用户按错误的价格付款。
+#
+# 接口基址。文档页写的是 https://ai6666.com/opcpay/api/pay/v1,
+# 官方 OpenAPI(openapi.json 的 servers)声明的是 https://pay.ai6666.com/api/pay/v1。
+# 默认用前者;若部署后请求 404 或域名不可达,改这一行即可,代码不用动。
+# opcpay_api_base = "https://ai6666.com/opcpay/api/pay/v1"
+# 请求超时(秒)。自检与下单共用这个值,设得太短会把慢响应误报成网络失败。
+# opcpay_timeout_secs = 20
+#
+# 【上线自检 —— 请务必在打开支付开关之前跑一遍】
+# 把 enabled / provider / 凭据 / 套餐映射都填好后,先调这个**只读**接口对账:
+#   GET /admin/api/payments/opcpay/readiness
+# 它会用渠道的 GET /capabilities + GET /product 与本地套餐比对,返回:
+#   ready=true/false        是否满足开卖条件
+#   capability_status       项目收费状态(必须 ENABLED 才能收到钱)
+#   channel_skus            渠道当前可售档位(含价格,便于人眼核对)
+#   mapped_plans            已正确映射的「套餐 → sku」
+#   unmapped_plans          启用了却没映射 SKU 的套餐(这些下单会被拒)
+#   orphan_skus             渠道有档位、本地没映射(用户买得到但发不了货)
+#   blockers                逐条可读的阻断原因
+# 全部通过后再把 enabled 置为 true。完整开通步骤见 docs/opcpay-go-live.md。
 
 # ---- 爱猹收(watcha)----
 # 凭据同样走环境变量注入。注意**沙箱与正式的 Key 不通用**:

@@ -4718,7 +4718,99 @@ pub async fn save_opcpay_webhook(
     Ok(Json(v))
 }
 
-/// POST /payments/notify/:provider —— 渠道异步回调入口(公开路由,可信性完全依赖验签)。
+/// GET /admin/api/payments/opcpay/readiness —— 一人付接入自检(预留入口)。
+///
+/// 用途:上线前把 `[payment].provider` 切到 opcpay、填好凭证之后,先跑这一遍,
+/// 用渠道自己的 `/capabilities` + `/product` 跟本地套餐映射对账,确认三件事:
+///
+/// 1. 项目收费状态是否已经 `ENABLED`(控制台审核没过时,用户点支付不会有钱进来);
+/// 2. 每个启用套餐映射的 `sku_id` 在渠道侧是否真实存在;
+/// 3. 本地 `price_cents` 与渠道档位价格是否一致 —— 该通道金额由档位决定、
+///    回调又不回传金额,价格错位事后无法纠正,只能在下单前拦住。
+///
+/// 这是**只读**接口:不建单、不动钱,凭证没填或渠道未启用时返回 `ready=false`
+/// 加明确的待办说明,而不是报错 —— 它本来就设计成"填完了点一下看行不行"。
+pub async fn opcpay_readiness(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    admin_guard(&state, &headers)?;
+    let cfg = state.config.load().payment.clone();
+    let active = cfg.enabled && crate::payment::normalize_provider(&cfg.provider) == "opcpay";
+
+    // 预留状态:未启用或没填凭证都算"还没开通",照常 200 返回待办,让前端能展示。
+    let api_key = match cfg.read_opcpay_api_key() {
+        Ok(k) => k,
+        Err(e) => {
+            let mut reasons = vec![format!("未配置 API 密钥({e})")];
+            if !active {
+                reasons.push("当前 [payment].provider 不是 opcpay,或 enabled=false".into());
+            }
+            return Ok(Json(json!({
+                "provider_active": active,
+                "ready": false,
+                "blockers": reasons,
+            })));
+        }
+    };
+
+    let http = state.http.clone();
+    let base = cfg.opcpay_api_base();
+    // 两个只读 GET 并发拉,免得自检要等两轮 RTT。
+    let fetch = |path: &'static str| {
+        let http = http.clone();
+        let base = base.clone();
+        let key = api_key.clone();
+        async move {
+            let resp = http
+                .get(format!("{base}{path}"))
+                .header("Authorization", format!("Bearer {key}"))
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("请求 {path} 失败: {e}"))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            if !status.is_success() {
+                anyhow::bail!(
+                    "{path} 返回 {status}: {}",
+                    v.get("error").and_then(|e| e.as_str()).unwrap_or(&text)
+                );
+            }
+            Ok::<Value, anyhow::Error>(v)
+        }
+    };
+    let (caps, product) = tokio::join!(fetch("/capabilities"), fetch("/product"));
+    // 凭证无效/网络不通时直接说清是哪个接口挂了,别让人对着空结论猜。
+    let caps = caps.map_err(|e| ApiError::BadRequest(format!("读取渠道能力失败: {e}")))?;
+    let product = product.map_err(|e| ApiError::BadRequest(format!("读取渠道套餐失败: {e}")))?;
+
+    let plans = storage::list_plans(&state.db)
+        .await
+        .map_err(|e| ApiError::Internal(format!("读取本地套餐失败: {e}")))?;
+    let local: Vec<crate::payment::opcpay::LocalPlan> = plans
+        .iter()
+        .filter_map(|p| {
+            Some(crate::payment::opcpay::LocalPlan {
+                id: p.get("id")?.as_str()?.to_string(),
+                name: p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                enabled: p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                price_cents: p.get("price_cents").and_then(|v| v.as_i64()).unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let readiness = crate::payment::opcpay::assess_readiness(&caps, &product, &local, &cfg);
+    let mut out = serde_json::to_value(&readiness)
+        .map_err(|e| ApiError::Internal(format!("自检结果序列化失败: {e}")))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("provider_active".into(), json!(active));
+        obj.insert("api_base".into(), json!(base));
+    }
+    Ok(Json(out))
+}
+
+
 ///
 /// 完整链路:**验签 → 定位订单 → 核对金额 → 幂等闸门 → 发货**。少了中间任何一步都会出事故:
 /// 不核对金额,则"下单 199 元、实付 1 分"也能发货;不过幂等闸门,则渠道的重复投递

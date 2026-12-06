@@ -581,6 +581,12 @@ async fn main() -> anyhow::Result<()> {
             "/payments/opcpay/webhook",
             post(admin::save_opcpay_webhook).get(admin::get_opcpay_webhook),
         )
+        // 一人付接入自检(只读):用渠道的 /capabilities + /product 与本地套餐映射对账。
+        // 上线前填完凭证先跑这里,能提前发现"档位编号错、价格没同步、收费状态还在审核"。
+        .route(
+            "/payments/opcpay/readiness",
+            get(admin::opcpay_readiness),
+        )
         // 管理操作审计
         .route("/audit-logs", get(admin::list_audit_logs))
         // 审计中间件:包裹全部 admin 路由,仅变更方法落库。
