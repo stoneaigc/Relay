@@ -7,7 +7,7 @@ import {
   Gauge, Zap, Timer, CalendarDays, KeySquare, Eye, EyeOff, ShieldCheck, Sparkles, Square, Trash2, ShoppingCart, Search,
   PanelLeftClose, PanelLeftOpen, ChevronRight,
 } from "lucide-react";
-import { api, getToken, clearToken, healthz, SITE_PREFIX, KeyInfo, ModelCard, QuotaInfo, PlanCard, chatStream, ChatMsg, RewardInfo, RewardClaim, RewardTask, EvidenceType, makeCostFormatter } from "./api";
+import { api, getToken, clearToken, healthz, SITE_PREFIX, KeyInfo, ModelCard, QuotaInfo, PlanCard, MyOrder, chatStream, ChatMsg, RewardInfo, RewardClaim, RewardTask, EvidenceType, makeCostFormatter } from "./api";
 import { copyText } from "./clipboard";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -413,65 +413,221 @@ function UsageCharts({ points }: { points: SeriesPoint[] }) {
 const compactTokens = (n: number) =>
   n >= 1_000_000 ? `${(n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(0)}K` : String(n);
 
-/** 套餐充值区:展示可购买套餐;支付渠道未接入时点击给出明确提示(下单链路已预留)。 */
-function PlanShop() {
+/** 充值页:余额 · 套餐余量 · 可购买套餐 · 我的订单。
+ *
+ * 独立成页的原因:原来充值卡片塞在概览里,支付开通后用户从「额度不足」的提示点过来,
+ * 得先在概览里翻找;而订单也需要固定入口 —— 支付成功但额度没到账时,
+ * 用户手里唯一能提供的线索就是订单号。
+ */
+function RechargePanel({ summary, quota, onChanged }: {
+  summary: { granted: number; used: number; balance: number } | null;
+  quota: QuotaInfo | null;
+  onChanged: () => void;
+}) {
   const [plans, setPlans] = useState<PlanCard[]>([]);
+  const [orders, setOrders] = useState<MyOrder[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
-  const [msg, setMsg] = useState<{ plan: string; text: string; ok: boolean } | null>(null);
-  useEffect(() => { api.plans().then((r) => setPlans(r.data ?? [])).catch(() => { /* 静默 */ }); }, []);
-  if (plans.length === 0) return null;
+  const [flash, setFlash] = useState<{ kind: "ok" | "warn" | "err"; text: string; payUrl?: string } | null>(null);
+  const [ordersLoaded, setOrdersLoaded] = useState(false);
+
+  const loadOrders = async () => {
+    try { const r = await api.myOrders(); setOrders(r.data ?? []); }
+    catch { /* 订单拉取失败不影响购买 */ }
+    finally { setOrdersLoaded(true); }
+  };
+
+  useEffect(() => {
+    api.plans().then((r) => setPlans(r.data ?? [])).catch(() => { /* 静默 */ });
+    void loadOrders();
+  }, []);
+
+  const planName = (id: string | null) => plans.find((p) => p.id === id)?.name ?? (id || "—");
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const fmtTime = (ts: number) => {
+    const d = new Date(ts * 1000);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const STATUS: Record<string, { label: string; cls: string }> = {
+    pending: { label: "待支付", cls: "text-amber-600" },
+    paid: { label: "已完成", cls: "text-emerald-600" },
+    failed: { label: "已失败", cls: "text-destructive" },
+  };
+  const liveBuckets = (quota?.plan_buckets ?? []).filter((b) => !b.expired && b.remaining_tokens > 0);
+
   const buy = async (p: PlanCard) => {
-    setBusy(p.id); setMsg(null);
+    setBusy(p.id); setFlash(null);
     try {
       const order = await api.createPaymentOrder(p.id);
-      if (order.pay_url) {
-        window.open(order.pay_url, "_blank");
-        setMsg({ plan: p.name, text: "下单成功,正在拉起支付…", ok: true });
-      } else {
-        setMsg({ plan: p.name, text: `下单成功(订单 ${order.order_id}),请完成支付`, ok: true });
+      // 免费套餐(price=0)后端直接发放,返回 {free:true},没有订单号 ——
+      // 早期版本在这里拼出"订单 undefined",会让人以为下了个坏单。
+      if (order.free) {
+        setFlash({ kind: "ok", text: `「${p.name}」为免费套餐,额度已直接发放到账户` });
+        onChanged();
+        return;
       }
+      setFlash({
+        kind: "ok",
+        text: `已生成订单 ${order.order_id ?? ""}${order.pay_url ? ",请在新窗口完成支付" : ",请完成支付"}`,
+        payUrl: order.pay_url ?? undefined,
+      });
+      // 自动拉起 + 保底可点链接:被浏览器拦截弹窗时用户仍能继续,而不是以为没反应。
+      if (order.pay_url) window.open(order.pay_url, "_blank", "noopener");
+      void loadOrders();
     } catch (e: any) {
-      setMsg({ plan: p.name, text: e?.message ?? "下单失败,请稍后重试", ok: false });
-    } finally {
-      setBusy(null);
-    }
+      if (e?.status === 501) {
+        // 501 = 部署方还没接支付渠道。这是部署状态而非故障,别让用户反复重试。
+        setFlash({ kind: "warn", text: "在线支付尚未开通。请联系管理员充值,或前往「奖励」页领取额度。" });
+      } else {
+        setFlash({ kind: "err", text: e?.message ?? "下单失败,请稍后重试" });
+      }
+    } finally { setBusy(null); }
   };
+
   return (
-    <div>
-      <div className="mb-2 flex items-center gap-1.5 text-sm font-semibold text-foreground">
-        <ShoppingCart className="h-4 w-4 text-primary" /> 套餐充值
-      </div>
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {plans.map((p) => (
-          <div key={p.id} className="flex flex-col rounded-xl border bg-card p-4 shadow-card">
-            <div className="flex items-start justify-between gap-2">
-              <div className="text-[0.95rem] font-semibold">{p.name}</div>
-              <div className="text-right">
-                <div className="text-xl font-bold tracking-tight">¥{(p.price_cents / 100).toFixed(p.price_cents % 100 ? 2 : 0)}</div>
+    <div className="space-y-5">
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
+        <Card>
+          <CardHeader className="pb-2"><CardTitle className="text-base">可用余额</CardTitle></CardHeader>
+          <CardContent>
+            <div className="mono text-3xl font-bold tracking-tight">
+              {summary ? summary.balance.toLocaleString() : "…"}
+              <span className="ml-1 text-sm font-medium text-muted-foreground">tokens</span>
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              {summary ? `累计获得 ${summary.granted.toLocaleString()} · 已消耗 ${summary.used.toLocaleString()}`
+                : "正在加载…"}
+            </p>
+            {summary && summary.balance < 0 && (
+              <p className="mt-2 text-xs text-destructive">已欠费,调用会被拒绝。</p>
+            )}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2"><CardTitle className="text-base">套餐余量</CardTitle></CardHeader>
+          <CardContent>
+            {liveBuckets.length === 0 ? (
+              <p className="text-sm text-muted-foreground">暂无生效中的套餐额度。</p>
+            ) : (
+              <div className="space-y-2">
+                {liveBuckets.map((b) => (
+                  <div key={b.id} className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-medium">{b.plan_name}</div>
+                      <div className="text-xs text-muted-foreground">到期 {fmtTime(b.expires_at)}</div>
+                    </div>
+                    <div className="mono shrink-0 text-sm font-semibold">{compactTokens(b.remaining_tokens)}</div>
+                  </div>
+                ))}
               </div>
-            </div>
-            <div className="mt-1 text-[0.8rem] text-muted-foreground">
-              {compactTokens(p.token_quota)} tokens{p.reset_period && p.reset_period !== "none" ? "/周期" : ""}
-              {" · "}{p.reset_period === "daily" ? "每日重置" : p.reset_period === "weekly" ? "每周重置" : p.reset_period === "monthly" ? "每月重置" : `有效期 ${p.validity_days} 天`}
-              {p.reset_period && p.reset_period !== "none" ? `(总有效期 ${p.validity_days} 天)` : ""}
-            </div>
-            {p.description && <p className="mt-1.5 line-clamp-2 text-[0.8rem] text-muted-foreground" title={p.description}>{p.description}</p>}
-            <button
-              onClick={() => void buy(p)}
-              disabled={busy === p.id}
-              className="mt-3 inline-flex h-9 items-center justify-center rounded-lg bg-primary px-3 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60"
-            >
-              {busy === p.id ? "下单中…" : "立即充值"}
-            </button>
-          </div>
-        ))}
+            )}
+          </CardContent>
+        </Card>
       </div>
-      {msg && (
-        <p className={cn("mt-2 rounded-lg border px-3 py-2 text-xs",
-          msg.ok ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-700" : "border-amber-500/30 bg-amber-500/5 text-amber-700")}>
-          {msg.plan}:{msg.text}
-        </p>
-      )}
+
+      <Card>
+        <CardHeader>
+          <div className="flex items-center gap-2">
+            <CardTitle className="text-base">购买套餐</CardTitle>
+            <ShoppingCart className="h-4 w-4 text-primary" />
+          </div>
+          <p className="text-xs text-muted-foreground">额度到账后优先消耗临期套餐,耗尽再扣主余额。</p>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {plans.length === 0 ? (
+            <p className="text-sm text-muted-foreground">管理员还没有上架可购买的套餐。</p>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {plans.map((p) => (
+                <div key={p.id} className="flex flex-col rounded-xl border bg-card p-4 shadow-card">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-[0.95rem] font-semibold">{p.name}</div>
+                    <div className="text-xl font-bold tracking-tight">
+                      ¥{(p.price_cents / 100).toFixed(p.price_cents % 100 ? 2 : 0)}
+                    </div>
+                  </div>
+                  <div className="mt-1 text-[0.8rem] text-muted-foreground">
+                    {compactTokens(p.token_quota)} tokens
+                    {p.reset_period && p.reset_period !== "none" ? "/周期" : ""}
+                    {" · "}
+                    {p.reset_period === "daily" ? "每日重置" : p.reset_period === "weekly" ? "每周重置"
+                      : p.reset_period === "monthly" ? "每月重置" : `有效期 ${p.validity_days} 天`}
+                    {p.reset_period && p.reset_period !== "none" ? `(总有效期 ${p.validity_days} 天)` : ""}
+                  </div>
+                  {p.description && (
+                    <p className="mt-1.5 line-clamp-2 text-[0.8rem] text-muted-foreground" title={p.description}>{p.description}</p>
+                  )}
+                  <button
+                    onClick={() => void buy(p)}
+                    disabled={busy === p.id}
+                    className="mt-3 inline-flex h-9 items-center justify-center rounded-lg bg-primary px-3 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60"
+                  >
+                    {busy === p.id ? "处理中…" : p.price_cents === 0 ? "免费领取" : "立即购买"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {flash && (
+            <div className={cn("rounded-lg border px-3 py-2 text-xs",
+              flash.kind === "ok" ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-700"
+                : flash.kind === "warn" ? "border-amber-500/30 bg-amber-500/5 text-amber-700"
+                  : "border-destructive/30 bg-destructive/5 text-destructive")}>
+              {flash.text}
+              {flash.payUrl && (
+                <a href={flash.payUrl} target="_blank" rel="noopener noreferrer" className="ml-2 font-semibold underline">打开支付页</a>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <div className="flex items-center justify-between gap-3">
+            <CardTitle className="text-base">我的订单</CardTitle>
+            <Button variant="ghost" size="sm" onClick={() => void loadOrders()}>
+              <RefreshCw className="h-4 w-4" />刷新
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {!ordersLoaded ? (
+            <p className="text-sm text-muted-foreground">正在加载…</p>
+          ) : orders.length === 0 ? (
+            <p className="text-sm text-muted-foreground">还没有订单。</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>订单号</TableHead>
+                    <TableHead>套餐</TableHead>
+                    <TableHead>金额</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>下单时间</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {orders.map((o) => (
+                    <TableRow key={o.order_id}>
+                      <TableCell className="mono text-xs">{o.order_id}</TableCell>
+                      <TableCell className="text-sm">{planName(o.plan_id)}</TableCell>
+                      <TableCell className="text-sm">¥{(o.amount_cents / 100).toFixed(2)}</TableCell>
+                      <TableCell className={cn("text-sm", STATUS[o.status]?.cls ?? "text-muted-foreground")}>
+                        {STATUS[o.status]?.label ?? o.status}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{fmtTime(o.created_at)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+          <p className="mt-3 text-xs text-muted-foreground">
+            支付后若额度未到账,请把订单号提供给管理员核对;同一笔订单不要重复下单。
+          </p>
+        </CardContent>
+      </Card>
     </div>
   );
 }
@@ -628,9 +784,10 @@ export default function App() {
   );
 }
 
-type Section = "overview" | "keys" | "models" | "chat" | "rewards" | "usage" | "docs";
+type Section = "overview" | "recharge" | "keys" | "models" | "chat" | "rewards" | "usage" | "docs";
 const NAV_ALL: { path: string; label: string; icon: any }[] = [
   { path: "/", label: "概览", icon: LayoutDashboard },
+  { path: "/recharge", label: "充值", icon: ShoppingCart },
   { path: "/keys", label: "API 密钥", icon: KeyRound },
   { path: "/models", label: "模型广场", icon: Boxes },
   { path: "/chat", label: "对话", icon: MessageSquare },
@@ -667,6 +824,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   useEffect(() => { healthz().then((h) => setVersion(h.version)).catch(() => {}); }, []);
   const nav = NAV_ALL.filter((n) => n.path !== "/rewards" || rewardsEnabled);
   const section: Section = loc.pathname.startsWith("/chat") ? "chat"
+    : loc.pathname.startsWith("/recharge") ? "recharge"
     : loc.pathname.startsWith("/models") ? "models"
     : loc.pathname.startsWith("/keys") ? "keys"
     : loc.pathname.startsWith("/rewards") ? "rewards"
@@ -675,7 +833,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   // 奖励功能关闭时,强制回退到概览页
   const effectiveSection = section === "rewards" && !rewardsEnabled ? "overview" as Section : section;
   // 标题与内容一致(按 effectiveSection 而非原始路径判断),避免奖励关闭时标题/内容不一致。
-  const title = effectiveSection === "chat" ? "对话" : effectiveSection === "models" ? "模型广场" : effectiveSection === "rewards" ? "奖励"
+  const title = effectiveSection === "chat" ? "对话" : effectiveSection === "recharge" ? "充值" : effectiveSection === "models" ? "模型广场" : effectiveSection === "rewards" ? "奖励"
     : effectiveSection === "keys" ? "API 密钥" : effectiveSection === "usage" ? "对话日志" : effectiveSection === "docs" ? "API 文档" : "概览";
 
   const loadUsage = async () => {
@@ -864,6 +1022,12 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
               <ModelsView models={models} />
             </div>
           </div>
+        ) : effectiveSection === "recharge" ? (
+          <div className="min-h-0 flex-1 overflow-auto">
+            <div className="p-4 md:p-6">
+              <RechargePanel summary={summary} quota={quota} onChanged={refresh} />
+            </div>
+          </div>
         ) : effectiveSection === "keys" ? (
           <div className="min-h-0 flex-1 overflow-auto">
             <div className="p-4 md:p-6">
@@ -894,7 +1058,18 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
                     <QuotaCell icon={CalendarDays} label="日预算" limit={quota?.budget.daily.limit ?? null} used={quota?.budget.daily.used ?? 0} fmt={compactTokens} hint={quota?.budget.daily.source} />
                     <QuotaCell icon={KeySquare} label="月预算" limit={quota?.budget.monthly.limit ?? null} used={quota?.budget.monthly.used ?? 0} fmt={compactTokens} hint={quota?.budget.monthly.source} />
                   </div>
-                  <PlanShop />
+                  {/* 概览只留入口:完整套餐与订单在独立充值页,避免两处维护同一套卡片 */}
+                  <Card>
+                    <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4">
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium">需要更多额度?</div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">查看可购买套餐,或在「我的订单」里核对支付状态。</p>
+                      </div>
+                      <Button size="sm" onClick={() => navigate("/recharge")}>
+                        <ShoppingCart className="h-4 w-4" />去充值
+                      </Button>
+                    </CardContent>
+                  </Card>
                   <Card>
                     <CardHeader>
                       <div className="flex items-center justify-between gap-3">

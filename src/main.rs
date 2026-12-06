@@ -442,7 +442,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/summary", get(portal::summary))
         .route("/quota", get(portal::quota))
         .route("/plans", get(portal::portal_plans))
-        .route("/payments/orders", post(portal::create_payment_order))
+        .route(
+            "/payments/orders",
+            post(portal::create_payment_order).get(portal::list_my_payment_orders),
+        )
         // 无异步回调的渠道(爱猹收)靠它主动确认到账,见 portal::confirm_payment_order。
         .route(
             "/payments/orders/:order_id/confirm",

@@ -2538,6 +2538,41 @@ pub async fn list_payment_orders(
         .collect())
 }
 
+/// 列出某用户的支付订单(倒序),供门户「我的订单」。
+///
+/// 支付成功但额度没到账时,用户唯一能提供的排查线索就是订单号,所以这个入口不能缺;
+/// 也便于用户自己对账(金额、状态、下单时间)。
+pub async fn list_payment_orders_by_user(
+    pool: &Db,
+    user_id: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<PaymentOrderRow>> {
+    let limit = limit.clamp(1, 100);
+    let rows = q!(
+        "SELECT id, provider, user_id, plan_id, tokens, amount_cents, status, trade_no, created_at, paid_at \
+         FROM payment_orders WHERE user_id = ? ORDER BY created_at DESC LIMIT ?"
+    )
+    .bind(user_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| PaymentOrderRow {
+            id: r.get::<String, _>("id"),
+            provider: r.get::<String, _>("provider"),
+            user_id: r.get::<String, _>("user_id"),
+            plan_id: r.try_get::<Option<String>, _>("plan_id").ok().flatten(),
+            tokens: r.try_get("tokens").unwrap_or(0),
+            amount_cents: r.try_get("amount_cents").unwrap_or(0),
+            status: r.get::<String, _>("status"),
+            trade_no: r.try_get::<Option<String>, _>("trade_no").ok().flatten(),
+            created_at: r.try_get("created_at").unwrap_or(0),
+            paid_at: r.try_get::<Option<i64>, _>("paid_at").ok().flatten(),
+        })
+        .collect())
+}
+
 /// 取该用户最近一条待支付订单。
 ///
 /// 用于渠道回调**只带用户、不带单号**的情形(一人付的权益事件主体是用户而非订单)。

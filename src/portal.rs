@@ -934,6 +934,44 @@ pub async fn portal_plans(
     Ok(Json(json!({ "data": data })))
 }
 
+/// GET /portal/payments/orders?limit= —— 当前用户的支付订单(倒序)。
+///
+/// 支付成功但额度没到账时,用户能提供的排查线索只有订单号,所以这个入口必须存在;
+/// 平时也方便用户自己对账。**只返回本人订单**,不做任何跨用户查询。
+pub async fn list_my_payment_orders(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<MyOrdersQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let uid = portal_user(&state, &headers)?;
+    let rows =
+        storage::list_payment_orders_by_user(&state.db, &uid.to_string(), q.limit.unwrap_or(20))
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|o| {
+            json!({
+                "order_id": o.id,
+                "plan_id": o.plan_id,
+                "tokens": o.tokens,
+                "amount_cents": o.amount_cents,
+                "status": o.status,
+                "trade_no": o.trade_no,
+                "created_at": o.created_at,
+                "paid_at": o.paid_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": data })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct MyOrdersQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
 #[derive(serde::Deserialize)]
 pub struct PortalPaymentOrderBody {
     /// 充值目标套餐(当前门户自助充值仅支持套餐;充主余额走管理员充值)。

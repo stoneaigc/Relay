@@ -100,11 +100,28 @@ export interface PlanCard {
   purchase_limit?: number;
 }
 
+/** 门户「我的订单」一行。金额单位分,时间为秒级时间戳。 */
+export interface MyOrder {
+  order_id: string;
+  plan_id: string | null;
+  tokens: number;
+  amount_cents: number;
+  status: "pending" | "paid" | "failed" | string;
+  trade_no: string | null;
+  created_at: number;
+  paid_at: number | null;
+}
+
 export const api = {
   me: () => req("/portal/api/me"),
   plans: (): Promise<{ data: PlanCard[] }> => req("/portal/api/plans"),
-  createPaymentOrder: (plan_id: string): Promise<{ order_id: string; status: string; pay_url: string | null }> =>
-    req("/portal/api/payments/orders", { method: "POST", body: JSON.stringify({ plan_id }) }),
+  /** 下单。免费套餐(price=0)不走支付渠道,后端直接发放并返回 {free:true},没有订单号。 */
+  createPaymentOrder: (plan_id: string): Promise<{
+    free?: boolean; order_id?: string; status?: string; pay_url?: string | null;
+  }> => req("/portal/api/payments/orders", { method: "POST", body: JSON.stringify({ plan_id }) }),
+  /** 我的支付订单:支付成功但额度未到账时,用户靠这里的订单号找管理员核对。 */
+  myOrders: (limit = 20): Promise<{ data: MyOrder[] }> =>
+    req(`/portal/api/payments/orders?limit=${limit}`),
   balance: () => req("/portal/api/balance"),
   keys: (): Promise<{ data: KeyInfo[] }> => req("/portal/api/keys"),
   createKey: (interface_kind: string): Promise<KeyMutationResp> =>
