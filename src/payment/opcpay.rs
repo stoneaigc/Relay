@@ -204,16 +204,14 @@ impl PaymentProvider for Opcpay {
             let pay_url = resp
                 .get("purchase_url")
                 .and_then(|u| u.as_str())
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("碳基圈未返回 purchase_url,无法拉起支付"))?;
+                .unwrap_or("");
 
             Ok(PaymentOrder {
                 order_id: idempotency_key,
                 provider: self.name().to_string(),
                 amount_cents: req.amount_cents,
                 status: "pending".to_string(),
-                pay_url: Some(pay_url),
+                pay_url: Some(validate_purchase_url(pay_url)?),
             })
         })
     }
@@ -596,6 +594,31 @@ pub fn assess_readiness(
         orphan_skus,
         blockers,
     }
+}
+
+/// 校验渠道返回的购买入口是否可以直接交给前端跳转。
+///
+/// 与官方 Node 示例的 `safePurchase` 同一口径:只接受 `https:` 与支付宝的
+/// `alipays:` 协议,且不能内嵌账号信息。渠道本身可信,但这是最后一道闸门 ——
+/// 万一上游被投毒或返回配置错误,`javascript:` / `data:` 这类 URL 交给浏览器
+/// 打开就是一个执行面。空串同样拒绝:没有入口就没法付款,不该静默通过。
+fn validate_purchase_url(raw: &str) -> anyhow::Result<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("碳基圈未返回 purchase_url,无法拉起支付");
+    }
+    let parsed = url::Url::parse(s)
+        .map_err(|e| anyhow!("碳基圈返回的 purchase_url 不是合法 URL({e}): {s}"))?;
+    if !matches!(parsed.scheme(), "https" | "alipays") {
+        bail!(
+            "碳基圈返回的 purchase_url 协议不受支持: {} (只允许 https / alipays)",
+            parsed.scheme()
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("碳基圈返回的 purchase_url 内嵌了账号信息,拒绝跳转: {s}");
+    }
+    Ok(s.to_string())
 }
 
 /// 从 `charging_options[]` 的一个元素构造档位摘要;缺 `sku_id` 的条目直接丢弃
@@ -1013,6 +1036,41 @@ mod tests {
         let r = assess_readiness(&ready_caps(), &product, &plans_two(), &sku_cfg());
         assert!(!r.ready);
         assert!(r.blockers.join("\n").contains("无法解析"));
+    }
+
+    // ---- 购买入口校验(对齐官方 safePurchase) ----
+
+    #[test]
+    fn purchase_url_accepts_https_and_alipays() {
+        assert_eq!(
+            validate_purchase_url("https://pay.ai6666.com/x?y=1").unwrap(),
+            "https://pay.ai6666.com/x?y=1"
+        );
+        assert!(validate_purchase_url("alipays://platformapi/startapp?appId=20000067").is_ok());
+    }
+
+    #[test]
+    fn purchase_url_rejects_executable_or_plain_schemes() {
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "http://pay.example.com/x",
+            "file:///etc/passwd",
+        ] {
+            let err = validate_purchase_url(bad).expect_err("危险协议必须拒绝").to_string();
+            assert!(err.contains("协议不受支持"), "input={bad} err={err}");
+        }
+    }
+
+    #[test]
+    fn purchase_url_rejects_embedded_credentials_and_empty() {
+        let err = validate_purchase_url("https://user:pass@pay.example.com/x")
+            .expect_err("内嵌账号信息必须拒绝")
+            .to_string();
+        assert!(err.contains("账号信息"), "{err}");
+
+        let err = validate_purchase_url("   ").expect_err("空入口必须拒绝").to_string();
+        assert!(err.contains("未返回 purchase_url"), "{err}");
     }
 
     #[test]
