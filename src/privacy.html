@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f5fa">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0f14">
+<meta name="robots" content="index,follow">
+<title>Relay · 隐私政策</title>
+<!--
+  部署者注意：
+  1. 本文档是通用模板，不构成法律意见。对外正式运营前建议请专业人士按《个人信息保护法》
+     及当地法规复核，特别是「保留期限」与「跨境传输」两节必须与实际部署情况一致。
+  2. 本服务默认部署在用户自行选择的位置；若上游模型服务商在境外，对话内容会跨境传输，
+     这一事实必须在「四、共享与跨境传输」中如实保留。
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f5fa; --card: #ffffff; --ink: #1a1d27; --ink-2: #4b5267;
+    --ink-3: #8b90a3; --line: #e6e8f0; --accent: #6366f1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0d0f14; --card: #161923; --ink: #e8eaf2; --ink-2: #a7aec4;
+      --ink-3: #737a90; --line: #262a38; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 20px 64px; background: var(--bg); color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 15px; line-height: 1.78;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: .01em; }
+  .brand .dot {
+    width: 20px; height: 20px; border-radius: 6px;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+  }
+  .top a { color: var(--ink-2); text-decoration: none; font-size: 13px; }
+  .top a:hover { color: var(--accent); }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 34px 38px 30px; box-shadow: 0 1px 2px rgba(16,20,40,.04);
+  }
+  h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -.01em; }
+  .meta { color: var(--ink-3); font-size: 12.5px; margin-bottom: 22px; }
+  h2 {
+    font-size: 15px; margin: 26px 0 8px; padding-top: 18px;
+    border-top: 1px solid var(--line);
+  }
+  h2:first-of-type { border-top: 0; padding-top: 0; margin-top: 0; }
+  p { margin: 8px 0; color: var(--ink-2); }
+  ul { margin: 8px 0; padding-left: 20px; color: var(--ink-2); }
+  li { margin: 5px 0; }
+  strong { color: var(--ink); font-weight: 650; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13.5px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--ink-3); font-weight: 600; font-size: 12.5px; }
+  td { color: var(--ink-2); }
+  .foot {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+    margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--line);
+    font-size: 13px; color: var(--ink-3);
+  }
+  .foot a { color: var(--accent); text-decoration: none; }
+  .foot a:hover { text-decoration: underline; }
+  @media (max-width: 560px) {
+    body { padding: 20px 12px 40px; font-size: 14.5px; }
+    .card { padding: 24px 20px; border-radius: 12px; }
+    table { font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand"><span class="dot"></span>Relay</div>
+    <a href="/login">← 返回登录</a>
+  </div>
+
+  <article class="card">
+    <h1>隐私政策</h1>
+    <p class="meta">生效日期：2026 年 12 月 6 日 · 最近更新：2026 年 12 月 6 日</p>
+
+    <h2>一、适用范围</h2>
+    <p>本政策说明本服务在你注册、登录、调用模型接口、管理额度以及发生支付时，如何收集、使用、存储与共享你的信息。本服务是自托管系统，数据控制者是<strong>本服务的部署运营方</strong>（即你访问的域名所属方），而不是本文档的开源作者。</p>
+
+    <h2>二、我们收集的信息</h2>
+    <table>
+      <thead><tr><th>类别</th><th>具体内容</th><th>来源</th></tr></thead>
+      <tbody>
+        <tr><td>账号信息</td><td>邮箱地址、账号名、显示名称、密码哈希（不可逆）、注册时间</td><td>你主动填写</td></tr>
+        <tr><td>访问凭证</td><td>API Key 的哈希与标识前缀、创建与吊销时间</td><td>系统生成</td></tr>
+        <tr><td>调用记录</td><td>所用模型、输入/输出 token 数、请求时间、耗时、状态码、请求 ID、失败原因</td><td>调用时自动产生</td></tr>
+        <tr><td>调用内容</td><td>你发送的对话内容与模型返回内容（用于转发与排障；默认仅保留有限时长与截断预览）</td><td>调用时自动产生</td></tr>
+        <tr><td>技术信息</td><td>IP 地址、User-Agent（用于限流、安全审计与故障排查）</td><td>请求自动携带</td></tr>
+        <tr><td>交易信息</td><td>订单号、套餐、金额、支付状态；<strong>不包含</strong>银行卡号与支付密码</td><td>下单与支付回调</td></tr>
+      </tbody>
+    </table>
+    <p>我们<strong>不主动收集</strong>身份证件、生物特征、精确位置、通讯录等敏感个人信息。请勿在对话内容中提交此类信息。</p>
+
+    <h2>三、信息如何使用</h2>
+    <ul>
+      <li>完成身份认证、签发与校验访问凭证；</li>
+      <li>把请求转发给上游模型服务商并回传结果；</li>
+      <li>计量 token 用量、扣减额度、生成账单与用量统计；</li>
+      <li>限流、防滥用、熔断与故障转移；</li>
+      <li>处置违规、排查故障与安全事件；</li>
+      <li>在你联系维护者时回复你的问题。</li>
+    </ul>
+    <p>我们<strong>不会</strong>将你的调用内容用于训练模型，也不会出售你的个人信息。</p>
+
+    <h2>四、共享与跨境传输</h2>
+    <ul>
+      <li><strong>上游模型服务商</strong>：为完成调用，你的对话内容会发送给你实际调用的上游服务商，其处理行为适用该服务商自己的隐私政策。</li>
+      <li><strong>支付机构</strong>：发生支付时，订单信息会由第三方支付机构处理；支付凭据由渠道持有，本服务不接触你的支付工具信息。</li>
+      <li><strong>法律要求</strong>：仅在依法配合有权机关调查，或为保护服务与用户安全所必需时，才可能提供必要信息。</li>
+      <li><strong>跨境传输</strong>：若你的部署位置或上游服务商位于境外，你的信息（含对话内容）可能被传输至境外处理。请根据自身合规要求判断是否使用。</li>
+    </ul>
+
+    <h2>五、存储地点与保留期限</h2>
+    <ul>
+      <li>数据存储在本服务部署方自行选择的服务器与数据库中，不经过本文档作者。</li>
+      <li>调用记录的保留期限由部署方在配置中设定（默认保留一段时间，超出后由后台任务分批清理）。</li>
+      <li>请求与响应内容默认只保留截断预览，用于排障；关闭预览后不再保存正文。</li>
+      <li>注销账号后，账号信息与对应凭据将被删除或匿名化；已生成的聚合统计可能以不可识别个人的形式继续保留。</li>
+    </ul>
+
+    <h2>六、安全措施</h2>
+    <ul>
+      <li>密码以加盐哈希存储，不可逆；API Key 只存哈希与标识前缀，完整值仅在创建时展示一次。</li>
+      <li>管理端与用户端权限分离，管理操作写入审计日志。</li>
+      <li>传输链路使用 HTTPS（由部署方配置）。</li>
+      <li>安全是持续过程：即便采取了合理措施，也无法保证绝对安全。发现异常请及时联系维护者并吊销凭证。</li>
+    </ul>
+
+    <h2>七、你的权利</h2>
+    <p>依据《个人信息保护法》等法规，你有权：</p>
+    <ul>
+      <li><strong>查询与访问</strong>：在控制台查看账号信息、调用记录与用量统计；</li>
+      <li><strong>更正</strong>：修改显示名称、邮箱等账号信息；</li>
+      <li><strong>删除</strong>：申请删除调用记录或注销账号；</li>
+      <li><strong>撤回同意</strong>：停止使用并注销账号；</li>
+      <li><strong>解释说明</strong>：就本政策或数据处理方式要求说明。</li>
+    </ul>
+    <p>行使上述权利请通过首页公示的联系方式联系维护者，我们会在合理期限内处理。</p>
+
+    <h2>八、Cookie 与本地存储</h2>
+    <ul>
+      <li>我们使用必要的 Cookie / 本地存储维持登录状态、记住界面偏好（如侧栏折叠）；</li>
+      <li>不接入第三方广告或行为追踪脚本；</li>
+      <li>清除浏览器数据会使你退出登录，不影响账号与数据本身。</li>
+    </ul>
+
+    <h2>九、未成年人保护</h2>
+    <p>本服务不面向未满 14 周岁的未成年人。若你是未成年人，请在监护人同意与指导下使用，并避免提交任何个人信息。</p>
+
+    <h2>十、政策更新与联系</h2>
+    <ul>
+      <li>本政策可能随功能调整而更新，更新后在本页面公示并修改「最近更新」日期。</li>
+      <li>对隐私问题、数据请求或安全事件，请通过本服务首页公示的联系方式与维护者联系。</li>
+    </ul>
+
+    <div class="foot">
+      <a href="/terms">服务条款</a>
+      <a href="/login">返回登录</a>
+      <span>Relay · 自托管模型 API 网关</span>
+    </div>
+  </article>
+</div>
+</body>
+</html>

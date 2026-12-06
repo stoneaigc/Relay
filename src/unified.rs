@@ -20,10 +20,27 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 const LOGIN_PAGE: &str = include_str!("login.html");
+/// 协议页与登录页同属「无需登录即可访问」的公开静态页:编译期嵌入,
+/// 不依赖前端构建产物,单二进制部署也能直接访问。
+const TERMS_PAGE: &str = include_str!("terms.html");
+const PRIVACY_PAGE: &str = include_str!("privacy.html");
 
 /// GET /login(与 / 共用):统一登录页(单文件静态页,相对路径请求,天然兼容子路径反代)。
 pub async fn login_page() -> Response {
     Html(LOGIN_PAGE).into_response()
+}
+
+/// GET /terms —— 服务条款。
+///
+/// 单独成页而不只放在注册弹层里,有两个原因:注册完成后用户仍需要随时可查;
+/// 《个人信息保护法》要求隐私政策「便于查阅」，藏在一次性弹层里不满足这一点。
+pub async fn terms_page() -> Response {
+    Html(TERMS_PAGE).into_response()
+}
+
+/// GET /privacy —— 隐私政策。
+pub async fn privacy_page() -> Response {
+    Html(PRIVACY_PAGE).into_response()
 }
 
 #[derive(Deserialize)]

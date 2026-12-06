@@ -807,6 +807,15 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
           <LogOut className="h-[18px] w-[18px] shrink-0" />{!collapsed && "退出登录"}
         </Button>
         {version && <div className={cn("pt-2 text-[0.8rem] tracking-wide text-subtle-foreground", collapsed ? "text-center" : "px-3")}>Relay v{version}</div>}
+        {/* 法律页入口:注册弹层只放摘要,完整条款要随时可查(个保法要求「便于查阅」)。
+            收起侧栏时不渲染——那里只剩图标,塞两个文字链接会把底部撑乱。 */}
+        {!collapsed && (
+          <div className="flex items-center gap-2 px-3 pt-1 pb-0.5 text-[0.75rem] text-subtle-foreground">
+            <a href={SITE_PREFIX + "/terms"} target="_blank" rel="noopener noreferrer" className="transition-colors hover:text-foreground">服务条款</a>
+            <span aria-hidden="true">·</span>
+            <a href={SITE_PREFIX + "/privacy"} target="_blank" rel="noopener noreferrer" className="transition-colors hover:text-foreground">隐私政策</a>
+          </div>
+        )}
       </div>
     </>
   );

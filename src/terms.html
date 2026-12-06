@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f5fa">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0f14">
+<meta name="robots" content="index,follow">
+<title>Relay · 服务条款</title>
+<!--
+  部署者注意：
+  1. 本文档是通用模板，不构成法律意见；对外正式运营前建议请专业人士按当地法规复核。
+  2. 文末「联系我们」使用「首页公示的联系方式」，如需具体邮箱请替换该段。
+  3. 若开通付费服务，请核对「五、额度、计费与退款」与实际定价、退款策略是否一致。
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f5fa; --card: #ffffff; --ink: #1a1d27; --ink-2: #4b5267;
+    --ink-3: #8b90a3; --line: #e6e8f0; --accent: #6366f1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0d0f14; --card: #161923; --ink: #e8eaf2; --ink-2: #a7aec4;
+      --ink-3: #737a90; --line: #262a38; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 20px 64px; background: var(--bg); color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 15px; line-height: 1.78;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: .01em; }
+  .brand .dot {
+    width: 20px; height: 20px; border-radius: 6px;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+  }
+  .top a { color: var(--ink-2); text-decoration: none; font-size: 13px; }
+  .top a:hover { color: var(--accent); }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 34px 38px 30px; box-shadow: 0 1px 2px rgba(16,20,40,.04);
+  }
+  h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -.01em; }
+  .meta { color: var(--ink-3); font-size: 12.5px; margin-bottom: 22px; }
+  h2 {
+    font-size: 15px; margin: 26px 0 8px; padding-top: 18px;
+    border-top: 1px solid var(--line);
+  }
+  h2:first-of-type { border-top: 0; padding-top: 0; margin-top: 0; }
+  p { margin: 8px 0; color: var(--ink-2); }
+  ul { margin: 8px 0; padding-left: 20px; color: var(--ink-2); }
+  li { margin: 5px 0; }
+  strong { color: var(--ink); font-weight: 650; }
+  .foot {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+    margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--line);
+    font-size: 13px; color: var(--ink-3);
+  }
+  .foot a { color: var(--accent); text-decoration: none; }
+  .foot a:hover { text-decoration: underline; }
+  @media (max-width: 560px) {
+    body { padding: 20px 12px 40px; font-size: 14.5px; }
+    .card { padding: 24px 20px; border-radius: 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand"><span class="dot"></span>Relay</div>
+    <a href="/login">← 返回登录</a>
+  </div>
+
+  <article class="card">
+    <h1>服务条款</h1>
+    <p class="meta">生效日期：2026 年 12 月 6 日 · 最近更新：2026 年 12 月 6 日</p>
+
+    <h2>一、服务说明</h2>
+    <p>本服务（下称「本服务」）是一个自托管的模型 API 网关，把多个上游模型服务商的接口聚合为统一入口，并向注册用户提供访问凭证、用量统计与额度管理能力。</p>
+    <ul>
+      <li>本服务<strong>按现状提供</strong>，不承诺稳定性、可用性、延迟或数据持久性，也不提供任何形式的服务等级协议（SLA）。</li>
+      <li>本服务可能因维护、上游变更或不可抗力在<strong>无事先通知</strong>的情况下中断、限流、重置数据或停止运行。</li>
+      <li>请勿将本服务用于生产性、关键性或不可恢复的业务场景。</li>
+    </ul>
+
+    <h2>二、账号与安全</h2>
+    <ul>
+      <li>你需提供真实可用的邮箱注册，并对账号下的一切操作负责。</li>
+      <li>API Key 等同于访问凭证，泄露即等同于账号被他人使用；请仅在服务端保存，<strong>不要写入前端代码、公开仓库或日志</strong>。</li>
+      <li>发现凭证泄露应立即在控制台吊销并重新生成。</li>
+      <li>同一用户不得通过批量注册、共享账号等方式绕过额度与限流限制。</li>
+    </ul>
+
+    <h2>三、使用规范</h2>
+    <p>你承诺在遵守上游模型服务商条款以及所在地法律法规的前提下使用本服务，并<strong>不得</strong>：</p>
+    <ul>
+      <li>生成、传播违法违规内容，或侵犯他人合法权益；</li>
+      <li>对本服务进行攻击、扫描、渗透，或试图绕过限流、计费与权限控制；</li>
+      <li>转售、出租、二次分发通过本服务获得的额度或访问凭证；</li>
+      <li>利用本服务从事任何未取得相应资质或许可的经营活动。</li>
+    </ul>
+    <p>根据《生成式人工智能服务管理暂行办法》，<strong>请勿向中国境内公众提供任何未按规定完成备案的生成式人工智能服务</strong>。是否属于「向境内公众提供」以及相应的登记/备案义务，由使用者自行判断并承担。</p>
+
+    <h2>四、额度与计费</h2>
+    <ul>
+      <li>额度以 token 为计量单位，按调用时上游返回的实际用量（输入 + 输出）乘以模型倍率与账号倍率扣减。</li>
+      <li>若上游未返回用量数据，本服务可能按请求与响应内容的长度进行<strong>本地估算</strong>并计费；估算值与实际用量可能存在偏差，日志中会标注来源。</li>
+      <li>额度为虚拟计量单位，<strong>不具有货币属性，不可兑换、不可提现、不可转让</strong>。</li>
+      <li>额度不足时调用会被拒绝；已产生的调用费用不因后续服务中断而退还。</li>
+      <li>不同上游的价格、限流与可用性由各服务商决定，本服务不对其变更作出保证。</li>
+    </ul>
+
+    <h2>五、付费服务与退款</h2>
+    <ul>
+      <li>付费套餐的价格、包含额度与有效期以下单页面展示为准；支付由第三方支付机构完成，本服务不存储你的银行卡号或支付密码。</li>
+      <li>支付成功后额度自动发放；若支付成功但额度未到账，请保留订单号联系维护者核查。</li>
+      <li>由于额度属即时消耗的虚拟商品，<strong>已发放并已开始使用的额度原则上不支持退款</strong>；若因服务方原因导致无法提供对应服务，可协商按未使用部分处理。</li>
+      <li>是否存在退款、发票或对账能力，取决于所接入的支付渠道；具体以支付页面与渠道说明为准。</li>
+    </ul>
+
+    <h2>六、服务变更与终止</h2>
+    <ul>
+      <li>本服务可能调整、合并或下线部分模型与套餐，调整前会尽量在控制台公示。</li>
+      <li>若你违反本条款，服务方有权在不事先通知的情况下限制、冻结或注销账号，且不承担由此产生的损失。</li>
+      <li>你可以随时停止使用并申请注销账号；注销后账号数据与调用记录不可恢复。</li>
+    </ul>
+
+    <h2>七、知识产权</h2>
+    <ul>
+      <li>本服务自身的程序、界面与文档的知识产权归项目维护者所有，并按仓库中声明的开源许可提供。</li>
+      <li>模型输出的内容由上游服务商与你的输入共同决定，其权属与使用限制适用上游服务商的条款。</li>
+      <li>你不得移除本服务界面上的版权、许可标识。</li>
+    </ul>
+
+    <h2>八、免责声明</h2>
+    <ul>
+      <li>本服务按「原样」提供，<strong>不对任何直接或间接损失承担责任</strong>，包括但不限于因服务中断、数据丢失、模型输出错误、上游服务变更或第三方支付故障所致的损失。</li>
+      <li>模型输出由上游生成，本服务不对其准确性、合法性、适用性作任何保证；你应自行判断并对使用结果负责。</li>
+      <li>因不可抗力、网络攻击、监管要求导致的服务中断或数据不可用，本服务不承担责任。</li>
+    </ul>
+
+    <h2>九、条款更新</h2>
+    <ul>
+      <li>本条款可能随服务调整而更新，更新后在本页面公示即生效，并更新页首的「最近更新」日期。</li>
+      <li>条款更新后继续使用本服务，视为接受变更后的条款；若不同意，请停止使用并注销账号。</li>
+    </ul>
+
+    <h2>十、联系我们</h2>
+    <p>如对本条款有疑问、需要行使数据相关权利，或需要报告违规使用，请通过本服务首页公示的联系方式与维护者联系。我们会在合理期限内回复。</p>
+
+    <div class="foot">
+      <a href="/privacy">隐私政策</a>
+      <a href="/login">返回登录</a>
+      <span>Relay · 自托管模型 API 网关</span>
+    </div>
+  </article>
+</div>
+</body>
+</html>

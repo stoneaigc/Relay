@@ -61,7 +61,7 @@ async fn strip_web_prefix(req: Request, next: Next) -> Response {
     // idx==0 说明请求本就挂在根路径(如 /admin/...),无前缀可剥,原样通过。
     let stripped = (|| -> Option<String> {
         let mut best: Option<usize> = None;
-        for app in ["admin", "portal", "v1", "login"] {
+        for app in ["admin", "portal", "v1", "login", "terms", "privacy"] {
             let needle = format!("/{app}");
             let pat_len = needle.len();
             let mut from = 0;
@@ -641,6 +641,10 @@ async fn main() -> anyhow::Result<()> {
             "/login",
             get(crate::unified::login_page).post(crate::unified::login),
         )
+        // 协议与隐私政策:公开可访问(无需登录),与登录页一样编译期嵌入单二进制。
+        // 独立成页是为了「随时可查」——只放在注册弹层里满足不了查阅与分享需求。
+        .route("/terms", get(crate::unified::terms_page))
+        .route("/privacy", get(crate::unified::privacy_page))
         .with_state(Arc::clone(&state))
         // ---- 静态前端 ----
         .nest_service("/portal", spa("portal"))

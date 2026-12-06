@@ -215,6 +215,11 @@
   .terms-body ul { margin: 0; padding-left: 18px; }
   .terms-body li { margin: 4px 0; }
   .terms-body b { color: #1a1d27; }
+  /* 弹层只放摘要,完整条款在独立页(/terms、/privacy);这里给出可点入口 */
+  .terms-more { margin: 16px 0 0; padding-top: 12px; border-top: 1px solid rgba(0,0,0,.07); font-size: 12px; color: #8b90a3; }
+  .terms-more a { color: var(--accent); text-decoration: none; }
+  .terms-more a:hover { text-decoration: underline; }
+  @media (prefers-color-scheme: dark) { .terms-more { border-color: rgba(255,255,255,.08); } }
   @media (prefers-color-scheme: dark) {
     .terms-box { background: #161923; border-color: #262a38; }
     .terms-head { border-color: #262a38; }
@@ -597,6 +602,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <li>本条款可能随服务调整而更新，更新后在本页面公示即生效；继续使用视为接受变更后的条款。</li>
         <li>若不同意本条款的任何内容，请停止注册与使用。</li>
       </ul>
+      <p class="terms-more"><a href="/terms" target="_blank" rel="noopener">查看完整服务条款</a> · <a href="/privacy" target="_blank" rel="noopener">隐私政策</a></p>
     </div>
   </div>
 </div>
