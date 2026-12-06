@@ -32,6 +32,14 @@ use serde::Serialize;
 /// 一笔充值下单请求(管理端或门户发起)。
 #[derive(Debug, Clone, Serialize)]
 pub struct PaymentOrderRequest {
+    /// 本地生成的业务单号,**调用渠道之前必须已落库**。
+    ///
+    /// 早期版本由各渠道实现自己生成(拿到渠道响应后上层才落库),这在支付链路上是
+    /// 一个真实缺口:渠道已经建好购买入口、用户可能已经付款,而落库失败时回调查不到
+    /// 订单,只能人工补。现在改成上层先生成、先落库、再把同一个号传给渠道 ——
+    /// 渠道侧的 `out_trade_no` / `idempotency_key` 与我们库里的 `id` 天然一致,
+    /// 重试也复用同一个号(官方参考实现同样是 "persist before the first provider write")。
+    pub order_id: String,
     pub user_id: String,
     /// 充值到套餐时为 Some(plan_id);充主余额时 None。
     pub plan_id: Option<String>,
@@ -40,6 +48,35 @@ pub struct PaymentOrderRequest {
     /// 应付金额(分)。
     pub amount_cents: i64,
     pub remark: String,
+}
+
+/// 生成业务单号。
+///
+/// 三个渠道共用同一形态(`RLY` + 32 位 hex = 35 字符):支付宝要求 `out_trade_no`
+/// 唯一且适合放进签名串,一人付要求 1–128 字符无首尾空白,爱猹收只看我们自己的号。
+pub fn new_order_id() -> String {
+    format!("RLY{}", uuid::Uuid::new_v4().simple())
+}
+
+/// 校验业务单号可用于渠道请求。
+///
+/// 单号会进入支付宝的签名正文和一人付的 `idempotency_key`,一旦混入空格、引号或
+/// 中文,签名串就被悄悄改形(支付宝侧不会报错,只会验签失败)。这里在发请求前拦住,
+/// 长度按渠道最严的区间取 16–80,字符集限制在 URL 安全的 `[A-Za-z0-9_-]`。
+pub(crate) fn checked_order_id(raw: &str) -> anyhow::Result<String> {
+    let s = raw.trim();
+    anyhow::ensure!(!s.is_empty(), "业务单号为空");
+    anyhow::ensure!(
+        (16..=80).contains(&s.len()),
+        "业务单号长度需在 16–80 字符之间(当前 {}): {s}",
+        s.len()
+    );
+    anyhow::ensure!(
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "业务单号只能包含字母、数字、下划线与连字符: {s}"
+    );
+    Ok(s.to_string())
 }
 
 /// 渠道下单结果。
@@ -91,8 +128,8 @@ pub struct PaymentCheck {
 
 /// 支付渠道抽象。
 pub trait PaymentProvider: Send + Sync {
-    /// 渠道标识(如 "wechatpay" / "alipay");当前仅测试断言使用。
-    #[allow(dead_code)]
+    /// 渠道标识(如 "alipay" / "opcpay"),下单时写入 `payment_orders.provider`,
+    /// 也是回调路径 `/payments/notify/:provider` 的比对依据。
     fn name(&self) -> &'static str;
     /// 创建支付单。Err 时端点把错误透出给调用方。
     fn create_order(
@@ -243,10 +280,38 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    fn order_id_is_generated_in_acceptable_shape() {
+        let id = new_order_id();
+        // RLY + 32 hex = 35 字符:支付宝签名串里安全,一人付 1–128 字符区间内。
+        assert!(id.starts_with("RLY"), "{id}");
+        assert_eq!(id.len(), 35, "{id}");
+        assert!(checked_order_id(&id).is_ok());
+        // 两次生成不能撞车(业务单号是回调唯一凭据)。
+        assert_ne!(new_order_id(), new_order_id());
+    }
+
+    #[test]
+    fn order_id_validation_rejects_unsafe_input() {
+        // 太短:一人付 16 字符起,过短的单号容易被猜。
+        assert!(checked_order_id("RLY1").is_err());
+        // 空格/引号会悄悄改形支付宝签名正文。
+        assert!(checked_order_id("RLY 1234567890abcdefghij").is_err());
+        assert!(checked_order_id("RLY\"1234567890abcdefghij").is_err());
+        // 中文同样不允许。
+        assert!(checked_order_id("RLY额度充值1234567890").is_err());
+        // 空与超长。
+        assert!(checked_order_id("   ").is_err());
+        assert!(checked_order_id(&"A".repeat(81)).is_err());
+        // 首尾空格被 trim 后合法。
+        assert!(checked_order_id("  RLY1234567890abcdefghij  ").is_ok());
+    }
+
     #[tokio::test]
     async fn unconfigured_provider_rejects_order() {
         let p = UnconfiguredProvider;
         let req = PaymentOrderRequest {
+            order_id: crate::payment::new_order_id(),
             user_id: "u1".into(),
             plan_id: None,
             tokens: 1000,

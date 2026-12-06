@@ -4556,21 +4556,15 @@ pub async fn create_payment_order(
     let cfg = state.config.load().payment.clone();
     let p = crate::payment::provider(&cfg);
     let plan_id = body.plan_id.clone();
-    let order = p
-        .create_order(crate::payment::PaymentOrderRequest {
-            user_id: body.user_id.trim().to_string(),
-            plan_id: body.plan_id,
-            tokens: body.tokens,
-            amount_cents: body.amount_cents,
-            remark: body.remark,
-        })
-        .await
-        .map_err(|e| ApiError::NotImplemented(e.to_string()))?;
 
-    // 与门户同理:落库必须先于把 pay_url 交给调用方,否则回调可能查不到订单。
+    // ---- 顺序很关键:先生成单号、先落库,最后才调渠道 ----
+    // 渠道一旦建好购买入口就无法撤销,而回调只认这个号。旧顺序(先调渠道、拿到号再落库)
+    // 在"落库失败"时会留下"用户已付款、本地查不到订单"的盲区,只能人工翻日志补单;
+    // 官方参考实现同样是 first persist, then call the provider。
+    let order_id = crate::payment::new_order_id();
     let row = storage::PaymentOrderRow {
-        id: order.order_id.clone(),
-        provider: order.provider.clone(),
+        id: order_id.clone(),
+        provider: p.name().to_string(),
         user_id: body.user_id.trim().to_string(),
         plan_id: plan_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         tokens: body.tokens,
@@ -4583,6 +4577,31 @@ pub async fn create_payment_order(
     storage::create_payment_order(&state.db, &row)
         .await
         .map_err(|e| ApiError::Internal(format!("支付订单落库失败: {e}")))?;
+
+    let mut order = match p
+        .create_order(crate::payment::PaymentOrderRequest {
+            order_id: order_id.clone(),
+            user_id: body.user_id.trim().to_string(),
+            plan_id: body.plan_id,
+            tokens: body.tokens,
+            amount_cents: body.amount_cents,
+            remark: body.remark,
+        })
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            // 渠道没建成:把占位记录收成终态。否则它会一直 pending,被
+            // latest_pending_payment_order 当成"待发货订单"匹配给别的回调。
+            if let Err(mark) = storage::mark_payment_order_failed(&state.db, &order_id, None).await {
+                tracing::warn!("[payment] 下单失败后把订单置 failed 也失败 id={order_id}: {mark}");
+            }
+            return Err(ApiError::NotImplemented(e.to_string()));
+        }
+    };
+    // 以本地号为准:渠道实现若返回了不一致的号,前端拿到的号会和库里对不上,
+    // 回调也就永远匹配不到这条订单。
+    order.order_id = order_id;
 
     Ok(Json(serde_json::to_value(order).unwrap_or_else(|_| json!({}))))
 }

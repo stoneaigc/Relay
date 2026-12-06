@@ -170,7 +170,8 @@ impl PaymentProvider for Opcpay {
                     req.plan_id
                 )
             })?;
-            let idempotency_key = format!("RLY{}", uuid::Uuid::new_v4().simple());
+            // 单号由上层生成并已落库:重试复用同一号,渠道侧不会重复建购买入口。
+            let idempotency_key = super::checked_order_id(&req.order_id)?;
             // 页面返回地址:付款完成后把用户送回自己的控制台。它只是跳转,不是支付成功通知,
             // 服务端同样要求与项目官网同域 + HTTPS。地址不合规时宁可不带,也不能让整个下单失败。
             let mut payload = json!({
@@ -832,6 +833,7 @@ mod tests {
     async fn create_order_rejects_plan_without_sku_mapping() {
         let p = Opcpay::new(test_config()).unwrap();
         let req = PaymentOrderRequest {
+            order_id: crate::payment::new_order_id(),
             user_id: "u-1001".into(),
             plan_id: Some("plan-unmapped".into()),
             tokens: 1_000_000,
@@ -849,6 +851,7 @@ mod tests {
         cfg.opcpay_sku_id = "sku_default".into();
         let p = Opcpay::new(cfg).unwrap();
         let req = PaymentOrderRequest {
+            order_id: crate::payment::new_order_id(),
             user_id: "u-1001".into(),
             plan_id: None,
             tokens: 0,

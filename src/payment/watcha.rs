@@ -209,7 +209,8 @@ impl PaymentProvider for Watcha {
 
             // 注意 order_id 是我们自己的单号,渠道侧没有"订单"这个概念——
             // 它以"用户 + 权益"来标识一次持有关系。发货仍以本地订单表为准。
-            let order_id = format!("RLY{}", uuid::Uuid::new_v4().simple());
+            // 单号由上层生成并已落库;爱猹收以「用户+权益」标识持有关系,不感知此号。
+            let order_id = super::checked_order_id(&req.order_id)?;
             Ok(PaymentOrder {
                 order_id,
                 provider: self.name().to_string(),
@@ -323,6 +324,7 @@ mod tests {
         let w = Watcha::new(cfg).expect("凭据齐全应可构造");
         let err = w
             .create_order(PaymentOrderRequest {
+                order_id: crate::payment::new_order_id(),
                 user_id: "u1".into(),
                 plan_id: Some("plan-pro".into()),
                 tokens: 0,
@@ -350,6 +352,7 @@ mod tests {
         let w = Watcha::new(cfg).expect("凭据齐全应可构造");
         let err = w
             .create_order(PaymentOrderRequest {
+                order_id: crate::payment::new_order_id(),
                 user_id: "u1".into(),
                 plan_id: Some("plan-pro".into()),
                 tokens: 0,
@@ -380,6 +383,7 @@ mod tests {
         let w = Watcha::new(cfg).expect("凭据齐全应可构造");
         let err = w
             .create_order(PaymentOrderRequest {
+                order_id: crate::payment::new_order_id(),
                 user_id: "u1".into(),
                 plan_id: Some("plan-basic".into()),
                 tokens: 0,

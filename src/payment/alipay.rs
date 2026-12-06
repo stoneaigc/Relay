@@ -91,7 +91,8 @@ impl PaymentProvider for Alipay {
             if req.amount_cents <= 0 {
                 bail!("下单金额必须大于 0:amount_cents={}", req.amount_cents);
             }
-            let out_trade_no = format!("RLY{}", uuid::Uuid::new_v4().simple());
+            // 单号由上层生成并已落库,这里只做渠道参数校验(见 mod::checked_order_id)。
+            let out_trade_no = super::checked_order_id(&req.order_id)?;
             let subject = if req.remark.trim().is_empty() {
                 "额度充值".to_string()
             } else {
@@ -326,6 +327,7 @@ mod tests {
 
     fn sample_order_request(cents: i64) -> PaymentOrderRequest {
         PaymentOrderRequest {
+            order_id: crate::payment::new_order_id(),
             user_id: "u1".into(),
             plan_id: Some("plan-basic".into()),
             tokens: 1_000_000,

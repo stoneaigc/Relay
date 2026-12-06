@@ -1008,22 +1008,14 @@ pub async fn create_payment_order(
 
     let cfg = state.config.load().payment.clone();
     let p = crate::payment::provider(&cfg);
-    let order = p
-        .create_order(crate::payment::PaymentOrderRequest {
-            user_id: uid.to_string(),
-            plan_id: Some(body.plan_id.trim().to_string()),
-            tokens,
-            amount_cents: amount,
-            remark: if body.remark.is_empty() { format!("门户自助充值套餐 {}", plan.get("name").and_then(|v| v.as_str()).unwrap_or("")) } else { body.remark },
-        })
-        .await
-        .map_err(|e| ApiError::NotImplemented(e.to_string()))?;
 
-    // 下单落库**必须在把 pay_url 返回给前端之前**完成:用户付款后渠道回调可能先于
-    // 任何前端请求到达,少了这条记录,验签通过也查不到该给谁发货。
+    // ---- 先生成单号、先落库,最后才调渠道 ----
+    // 用户付款后渠道回调可能先于任何前端请求到达;而渠道侧建好购买入口又无法撤销。
+    // 所以"落库"必须发生在调渠道之前,否则落库失败时就只剩一条"已付款、查无订单"的孤儿交易。
+    let order_id = crate::payment::new_order_id();
     let row = storage::PaymentOrderRow {
-        id: order.order_id.clone(),
-        provider: order.provider.clone(),
+        id: order_id.clone(),
+        provider: p.name().to_string(),
         user_id: uid.to_string(),
         plan_id: Some(body.plan_id.trim().to_string()),
         tokens,
@@ -1036,6 +1028,30 @@ pub async fn create_payment_order(
     storage::create_payment_order(&state.db, &row)
         .await
         .map_err(|e| ApiError::Internal(format!("支付订单落库失败: {e}")))?;
+
+    let mut order = match p
+        .create_order(crate::payment::PaymentOrderRequest {
+            order_id: order_id.clone(),
+            user_id: uid.to_string(),
+            plan_id: Some(body.plan_id.trim().to_string()),
+            tokens,
+            amount_cents: amount,
+            remark: if body.remark.is_empty() { format!("门户自助充值套餐 {}", plan.get("name").and_then(|v| v.as_str()).unwrap_or("")) } else { body.remark },
+        })
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            // 渠道没建成(套餐未上架、档位未配置、网络失败…):占位记录收成终态,
+            // 避免它一直 pending 被 confirm/回调链路当成待发货订单。
+            if let Err(mark) = storage::mark_payment_order_failed(&state.db, &order_id, None).await {
+                tracing::warn!("[payment] 下单失败后把订单置 failed 也失败 id={order_id}: {mark}");
+            }
+            return Err(ApiError::NotImplemented(e.to_string()));
+        }
+    };
+    // 以本地号为准,保证前端拿到的号与库里、与回调里的是同一个。
+    order.order_id = order_id;
 
     Ok(Json(serde_json::to_value(order).unwrap_or_else(|_| json!({}))))
 }
