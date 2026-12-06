@@ -1335,8 +1335,8 @@ function PlanDialog({ dlg, onClose, onSaved }: { dlg: { edit: PlanRow | null } |
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
-        <DialogHeader>
+      <DialogContent className="pt-0 pb-0">
+        <DialogHeader className="sticky top-0 z-10 -mx-6 -mb-4 border-b border-border bg-card px-6 pb-3 pt-6">
           <DialogTitle>{edit ? "编辑套餐" : "创建套餐"}</DialogTitle>
           <DialogDescription>套餐是面向付费的额度包:扣费优先消耗临期套餐余量,耗尽后扣主余额。</DialogDescription>
         </DialogHeader>
@@ -1411,11 +1411,12 @@ function PlanDialog({ dlg, onClose, onSaved }: { dlg: { edit: PlanRow | null } |
               启用(停用后不可再充值,已有余量仍可消耗)
             </label>
           )}
-          {err && <p className="text-sm text-destructive">{err}</p>}
-          <div className="flex justify-end gap-2 pt-1">
-            <Button variant="outline" onClick={onClose}>取消</Button>
-            <Button onClick={submit}>{edit ? "保存" : "创建"}</Button>
-          </div>
+        </div>
+        {/* 底栏吸底:额度/周期/升降级组字段较多,保存按钮不能随内容滚出视野。 */}
+        <div className="sticky bottom-0 -mx-6 flex shrink-0 items-center justify-end gap-2 border-t border-border bg-card px-6 py-3.5">
+          {err && <p className="mr-auto text-sm text-destructive">{err}</p>}
+          <Button variant="outline" onClick={onClose}>取消</Button>
+          <Button onClick={submit}>{edit ? "保存" : "创建"}</Button>
         </div>
       </DialogContent>
     </Dialog>

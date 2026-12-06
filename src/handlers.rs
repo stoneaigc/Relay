@@ -427,6 +427,9 @@ pub async fn run_chat(
     let req_start = std::time::Instant::now();
     // 请求体预览:跟随存储后端落库(SQLite/PG req_body 列 / ES 文档字段);body_preview_max_bytes=0 时不采集。
     let req_preview = reqlog::body_preview(&serde_json::to_vec(&req).unwrap_or_default(), state.config.load().logging.body_preview_max_bytes);
+    // 请求正文权重:只在"上游一个 usage 都没回"时用于兜底估算(见 fill_missing_usage)。
+    // 在这里算一次,避免每个候选 / 每轮重试重复遍历请求体。
+    let req_weight = json_text_weight(&req);
 
     macro_rules! fail_global {
         () => {
@@ -730,7 +733,7 @@ pub async fn run_chat(
                             resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return Ok(cache_wrap(state.clone(), stream_response(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, base_url.to_string(), api_key.map(|s| s.to_string()), trace), cache_key, stream, embed_meta));
+                        return Ok(cache_wrap(state.clone(), stream_response(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, base_url.to_string(), api_key.map(|s| s.to_string()), req_weight, trace), cache_key, stream, embed_meta));
                     }
                     Ok(resp) => {
                         state.breaker_success(&ukey).await;
@@ -850,7 +853,7 @@ pub async fn run_chat(
                             resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return Ok(cache_wrap(state.clone(), anthropic_stream_response(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, base_url.to_string(), api_key.map(|s| s.to_string()), trace), cache_key, stream, embed_meta));
+                        return Ok(cache_wrap(state.clone(), anthropic_stream_response(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, base_url.to_string(), api_key.map(|s| s.to_string()), req_weight, trace), cache_key, stream, embed_meta));
                     }
                     Ok(resp) => {
                         state.breaker_success(&ukey).await;
@@ -1027,6 +1030,8 @@ fn anthropic_stream_response(
     key_id: Option<uuid::Uuid>,
     base_url: String,
     api_key: Option<String>,
+    // 请求正文的估算权重(1/4 token),仅在上游不回 usage 时用于兜底计费。
+    req_weight: u64,
     trace: RunTrace,
 ) -> Response {
     let user_id = user.id;
@@ -1043,6 +1048,8 @@ fn anthropic_stream_response(
         let mut buf: Vec<u8> = Vec::new();
         let mut input = 0u32;
         let mut output = 0u32;
+        // 下行正文的估算权重:该协议即使 usage 缺失也要能量到输出量。
+        let mut out_w: u64 = 0;
         let mut finish = "stop";
         let mut stream_ok = true;
         let id = format!("chatcmpl-{}", &uuid::Uuid::new_v4().to_string()[..8]);
@@ -1103,15 +1110,18 @@ fn anthropic_stream_response(
                                 match ev.pointer("/delta/type").and_then(|t| t.as_str()) {
                                     Some("text_delta") => {
                                         if let Some(text) = ev.pointer("/delta/thinking").and_then(|v| v.as_str()) {
+                                            out_w += text_weight(text);
                                             send!(Bytes::from(oai_chunk(&id, &model, json!({"reasoning_content": text}), None)));
                                         }
                                         if let Some(text) = ev.pointer("/delta/text").and_then(|v| v.as_str()) {
+                                            out_w += text_weight(text);
                                             send!(Bytes::from(oai_chunk(&id, &model, json!({"content": text}), None)));
                                         }
                                     }
                                     // Anthropic 扩展思考 → OpenAI reasoning_content。
                                     Some("thinking_delta") => {
                                         if let Some(t) = ev.pointer("/delta/thinking").and_then(|v| v.as_str()) {
+                                            out_w += text_weight(t);
                                             send!(Bytes::from(oai_chunk(&id, &model, json!({"reasoning_content": t}), None)));
                                         }
                                     }
@@ -1156,6 +1166,14 @@ fn anthropic_stream_response(
         trace.resp_preview = preview.finish();
 
         // ---- 结算(task 内,保证执行) ----
+        // Anthropic 官方一定回 usage,但兼容实现可能省略:缺失时同样按正文估算。
+        let (input, output, estimated) = fill_missing_usage(input, output, req_weight, out_w);
+        if estimated {
+            tracing::warn!(
+                "[billing] Anthropic 上游未返回完整 usage,已按字符估算 request_id={} input={} output={}",
+                trace.request_id, input, output
+            );
+        }
         let charged = ((input as f64 + output as f64) * multiplier * user.bill_multiplier()).round() as i64;
         user.deduct(charged);
         user.record_tokens(input.saturating_add(output));
@@ -2252,6 +2270,8 @@ fn stream_response(
     key_id: Option<uuid::Uuid>,
     base_url: String,
     api_key: Option<String>,
+    // 请求正文的估算权重(1/4 token),仅在上游不回 usage 时用于兜底计费。
+    req_weight: u64,
     trace: RunTrace,
 ) -> Response {
     let user_id = user.id;
@@ -2313,6 +2333,16 @@ fn stream_response(
         trace.resp_preview = preview.finish();
 
         // ---- 结算(task 内,保证执行) ----
+        // 上游忽略 include_usage 时 input/output 都是 0:按实际下发的正文估算,
+        // 否则这段流量会被计成 0 —— 用户额度不掉、账单也看不出来。
+        let (input, output, estimated) = fill_missing_usage(input, output, req_weight, rw.out_weight());
+        if estimated {
+            tracing::warn!(
+                "[billing] 上游未返回 usage,已按字符估算 request_id={} input={} output={}; \
+                 实际用量可能有偏差,建议核对该上游是否支持 stream_options.include_usage",
+                trace.request_id, input, output
+            );
+        }
         let charged =
             ((input as f64 + output as f64) * multiplier * user.bill_multiplier()).round() as i64;
         user.deduct(charged);
@@ -2452,14 +2482,98 @@ enum SseFlavor {
 /// SSE 流改写器:跨 chunk 行缓冲,按「完整行」做 JSON 级改写与 usage 提取。
 /// 取代字节级替换,修复:① key 被 chunk 边界切开漏改(模型名泄露 / reasoning 漏转换);
 /// ② 值内容里同名 JSON 字面量被误改(只动字段名,不碰字符串值)。
+// ===================== 上游未返回 usage 时的本地估算 =====================
+//
+// 为什么需要:OpenAI 兼容上游只有在收到 `stream_options.include_usage` 时才回 usage
+// (本项目在 providers/openai.rs 里已经注入),但部分自建 / 代理实现会忽略这个参数。
+// 此时若把用量当 0,整段流量就等于免费,而且**没有任何报错**——线上只能靠账单异常
+// 或用户投诉"额度不掉"才发现。这里按字符数兜底估算,让这类流量至少被测量到。
+//
+// 口径(宁少收不多收,避免把估算偏差转嫁给用户):
+//   - 中日韩字符:约 1 字符 = 1 token
+//   - 其余字符:约 4 字符 = 1 token
+// 权重以 1/4 token 为单位做整数累加,不引入浮点;最终向上取整。
+
+/// 是否按"1 字符 ≈ 1 token"计的中日韩字符。
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3040..=0x30FF   // 日文假名
+        | 0x3400..=0x4DBF // 汉字扩展 A
+        | 0x4E00..=0x9FFF // 基本汉字
+        | 0xAC00..=0xD7AF // 韩文音节
+        | 0xF900..=0xFAFF // 兼容汉字
+        | 0xFF01..=0xFF60 // 全角标点与字母
+    )
+}
+
+/// 单字符权重(单位:1/4 token)。
+fn token_weight(ch: char) -> u64 {
+    if is_cjk(ch) {
+        4
+    } else {
+        1
+    }
+}
+
+/// 权重换算成 token,向上取整。
+fn weight_to_tokens(w: u64) -> u32 {
+    ((w + 3) / 4).min(u32::MAX as u64) as u32
+}
+
+fn text_weight(s: &str) -> u64 {
+    s.chars().map(token_weight).sum()
+}
+
+/// 递归累加 JSON 里所有**字符串值**的权重。
+///
+/// 只算值、不算键名与结构符号:`messages` 的语义内容是这些值,而
+/// `"role":"user"` 里的键名属于协议开销,算进去会系统性高估。
+fn json_text_weight(v: &Value) -> u64 {
+    match v {
+        Value::String(s) => text_weight(s),
+        Value::Array(a) => a.iter().map(json_text_weight).sum(),
+        Value::Object(o) => o.values().map(json_text_weight).sum(),
+        _ => 0,
+    }
+}
+
+/// 补全缺失的 usage,返回 `(input, output, 是否经过估算)`。
+///
+/// 只在"观测值为 0 且确有可估文本"时补:上游明确报 0、响应也确实为空时保持 0
+/// 才是对的(空响应就是没消耗,不能凭空收费)。
+fn fill_missing_usage(obs_in: u32, obs_out: u32, in_w: u64, out_w: u64) -> (u32, u32, bool) {
+    let mut estimated = false;
+    let input = if obs_in == 0 && in_w > 0 {
+        estimated = true;
+        weight_to_tokens(in_w)
+    } else {
+        obs_in
+    };
+    let output = if obs_out == 0 && out_w > 0 {
+        estimated = true;
+        weight_to_tokens(out_w)
+    } else {
+        obs_out
+    };
+    (input, output, estimated)
+}
+
 struct SseRewriter {
     buf: Vec<u8>,
     flavor: SseFlavor,
+    /// 下发正文的估算权重(1/4 token 为单位)。供"上游不回 usage"时兜底计费用,
+    /// 只累加真正写给用户的文本,不含 SSE 帧与 JSON 键名。
+    out_weight: u64,
 }
 
 impl SseRewriter {
     fn new(flavor: SseFlavor) -> Self {
-        Self { buf: Vec::new(), flavor }
+        Self { buf: Vec::new(), flavor, out_weight: 0 }
+    }
+
+    /// 已下发正文的估算权重。
+    fn out_weight(&self) -> u64 {
+        self.out_weight
     }
 
     /// 喂入一个上游 chunk,返回改写后应下发的字节(可能为空)。
@@ -2478,7 +2592,7 @@ impl SseRewriter {
         std::mem::take(&mut self.buf)
     }
 
-    fn rewrite_line(&self, line: &[u8], public_model: &str, input: &mut u32, output: &mut u32) -> Vec<u8> {
+    fn rewrite_line(&mut self, line: &[u8], public_model: &str, input: &mut u32, output: &mut u32) -> Vec<u8> {
         let s = String::from_utf8_lossy(line);
         let Some(payload) = s.trim_start().strip_prefix("data:") else {
             return line.to_vec(); // 空行 / 注释 / event: 等原样透传
@@ -2509,6 +2623,14 @@ impl SseRewriter {
                 if let Some(choices) = v.get_mut("choices").and_then(|c| c.as_array_mut()) {
                     for choice in choices.iter_mut() {
                         for key in ["message", "delta"] {
+                            // 先按原样累计正文权重(改写只动 key 名,不影响 content 文本)。
+                            if let Some(text) = choice
+                                .get(key)
+                                .and_then(|x| x.get("content"))
+                                .and_then(|c| c.as_str())
+                            {
+                                self.out_weight += text_weight(text);
+                            }
                             if let Some(obj) = choice.get_mut(key).and_then(|x| x.as_object_mut()) {
                                 if obj.contains_key("reasoning") && !obj.contains_key("reasoning_content") {
                                     if let Some(r) = obj.remove("reasoning") {
@@ -2521,6 +2643,9 @@ impl SseRewriter {
                 }
             }
             SseFlavor::AnthropicPassthrough => {
+                if let Some(text) = v.pointer("/delta/text").and_then(|x| x.as_str()) {
+                    self.out_weight += text_weight(text);
+                }
                 if let Some(i) = v.pointer("/message/usage/input_tokens").and_then(|x| x.as_u64()) {
                     *input = i as u32;
                 }
@@ -2766,5 +2891,74 @@ mod tests {
     fn validate_chat_payload_accepts_valid_payload() {
         let req = serde_json::json!({"model": "m", "max_tokens": 10, "messages": [{"role":"user","content":"hi"}], "stream": true});
         assert!(validate_chat_payload(&req).is_ok());
+    }
+
+    // ---- 缺失 usage 的本地估算 ----
+
+    #[test]
+    fn text_weight_counts_cjk_as_one_token_per_char() {
+        // 2 个汉字 = 8 权重 = 2 token
+        assert_eq!(text_weight("你好"), 8);
+        assert_eq!(weight_to_tokens(8), 2);
+        // 5 个 ASCII 字符 = 5 权重,向上取整到 2 token(不是 1)
+        assert_eq!(text_weight("hello"), 5);
+        assert_eq!(weight_to_tokens(5), 2);
+        // 空文本不产生用量
+        assert_eq!(text_weight(""), 0);
+        assert_eq!(weight_to_tokens(0), 0);
+        // 混排:2 汉字(8) + 空格与单词(约 6 字符 → 6) = 14 → 4 token
+        assert_eq!(text_weight("你好 relay"), 8 + 6);
+    }
+
+    #[test]
+    fn json_text_weight_ignores_keys_and_structure() {
+        let v = serde_json::json!({
+            "role": "user",
+            "content": "你好"
+        });
+        // 只算两个字符串值:user(4) + 你好(8) = 12;键名与括号不计
+        assert_eq!(json_text_weight(&v), 12);
+        // 嵌套数组同样递归累加
+        let multi = serde_json::json!({"messages": [{"content": "hi"}, {"content": "你好"}]});
+        assert_eq!(json_text_weight(&multi), 2 + 8);
+        // 非字符串值不参与
+        assert_eq!(json_text_weight(&serde_json::json!({"n": 1, "ok": true, "nul": null})), 0);
+    }
+
+    #[test]
+    fn fill_missing_usage_only_fills_when_absent() {
+        // 上游给了真实值:一个字都不能改
+        assert_eq!(fill_missing_usage(120, 80, 9_999, 9_999), (120, 80, false));
+        // 全缺且有正文:按权重估算
+        assert_eq!(fill_missing_usage(0, 0, 8, 5), (2, 2, true));
+        // 全缺且无正文(空响应/纯错误):保持 0,不能凭空收费
+        assert_eq!(fill_missing_usage(0, 0, 0, 0), (0, 0, false));
+        // 只有 output 缺:只补 output,已报的 input 原样保留
+        assert_eq!(fill_missing_usage(120, 0, 500, 8), (120, 2, true));
+    }
+
+    #[test]
+    fn sse_rewriter_accumulates_streamed_content_weight() {
+        let mut rw = SseRewriter::new(SseFlavor::OpenaiChat);
+        let mut input = 0u32;
+        let mut output = 0u32;
+        // 两个内容 chunk:每个 2 个汉字
+        rw.feed("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n".as_bytes(), "m", &mut input, &mut output);
+        rw.feed("data: {\"choices\":[{\"delta\":{\"content\":\"世界\"}}]}\n\n".as_bytes(), "m", &mut input, &mut output);
+        assert_eq!(rw.out_weight(), 16, "4 个汉字应为 16 权重(4 token)");
+        assert_eq!(weight_to_tokens(rw.out_weight()), 4);
+        // 带 usage 的尾帧:观测值就位,权重继续累加但结算会优先用观测值
+        rw.feed("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22}}\n\n".as_bytes(), "m", &mut input, &mut output);
+        assert_eq!((input, output), (11, 22));
+    }
+
+    #[test]
+    fn sse_rewriter_accumulates_anthropic_text_delta() {
+        let mut rw = SseRewriter::new(SseFlavor::AnthropicPassthrough);
+        let mut input = 0u32;
+        let mut output = 0u32;
+        rw.feed("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}\n\n".as_bytes(), "m", &mut input, &mut output);
+        assert_eq!(rw.out_weight(), 8);
+        assert_eq!((input, output), (0, 0), "该路径的 usage 只从 message_start/message_delta 取");
     }
 }
