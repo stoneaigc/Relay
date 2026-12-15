@@ -232,26 +232,32 @@ function Section({ id, title, desc, children }: { id: string; title: string; des
 }
 
 export default function DocsView() {
-  // 示例里的模型名默认用平台的第一个可用模型:照抄示例即可跑通,不用先回模型广场改名。
-  // 取不到(未登录/无可用模型)时退回通用占位 chat。
+  // 示例里的模型名默认用第一个可对话的安全模型名:照抄示例即可跑通,不用先回模型广场改名。
+  // 排除向量/语音/搜索/rerank 模型；取不到或含不安全字符时退回通用占位 chat。
   const [modelName, setModelName] = useState("chat");
   useEffect(() => {
     let cancelled = false;
     api.models()
       .then((r) => {
-        const n = r.data?.[0]?.name;
+        const n = r.data?.find((m) => {
+          const tags = m.tags.join(" ").toLowerCase();
+          return !/(语音|搜索|asr|speech|transcri|tts|search|向量|embedding|rerank)/.test(tags)
+            && /^[A-Za-z0-9._:\/@-]{1,128}$/.test(m.name);
+        })?.name;
         if (!cancelled && n) setModelName(n);
       })
       .catch(() => { /* 示例保留占位名即可 */ });
     return () => { cancelled = true; };
   }, []);
   // 只替换作为模型名出现的 chat,避免误伤文案里的普通单词。
-  const M = (s: string) =>
-    s
-      .replace(/"model": "chat"/g, `"model": "${modelName}"`)
-      .replace(/model="chat"/g, `model="${modelName}"`)
-      .replace(/model: "chat"/g, `model: "${modelName}"`)
-      .replace(/"id": "chat"/g, `"id": "${modelName}"`);
+  const M = (s: string) => {
+    const m = /^[A-Za-z0-9._:\/@-]{1,128}$/.test(modelName) ? modelName : "chat";
+    return s
+      .replace(/"model": "chat"/g, () => `"model": "${m}"`)
+      .replace(/model="chat"/g, () => `model="${m}"`)
+      .replace(/model: "chat"/g, () => `model: "${m}"`)
+      .replace(/"id": "chat"/g, () => `"id": "${m}"`);
+  };
   // 左侧目录滚动高亮:观察各章节进入视口的情况,最近进入者高亮。
   const [active, setActive] = useState(NAV_SECTIONS[0].id);
   useEffect(() => {

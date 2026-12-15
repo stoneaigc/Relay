@@ -113,7 +113,9 @@ pub struct UsersQuery {
 pub fn normalize_page(page: Option<u32>, page_size: Option<u32>) -> (u32, u32, u32) {
     let page = page.unwrap_or(1).max(1);
     let page_size = page_size.unwrap_or(20).clamp(1, 100);
-    (page, page_size, (page - 1) * page_size)
+    // 极大的 page 会让 (page-1)*page_size 溢出：debug 下 panic、release 下回绕出错误偏移。
+    // 用饱和乘法保证任意 page 参数都只会得到空结果，不会打断请求或进程。
+    (page, page_size, (page - 1).saturating_mul(page_size))
 }
 
 /// 计算总页数:ceil(total / page_size)。
@@ -360,6 +362,9 @@ pub async fn list_users(
         .map(|u| {
             let live = state.user(&u.id);
             let balance = live.as_ref().map(|x| x.balance()).unwrap_or(u.token_balance);
+            // 套餐余量(未过期桶)与主余额分开返回：门户概览「余额」= 主余额+套餐余量，
+            // 管理端列表同时给出 available_balance，避免两边都叫「余额」却口径不同。
+            let plan_balance = live.as_ref().map(|x| x.available() - x.balance()).unwrap_or(0);
             let uid = u.id.to_string();
             let used = used_map.get(&uid).copied().unwrap_or(0);
             let today = today_map.get(&uid).copied().unwrap_or(0);
@@ -380,10 +385,12 @@ pub async fn list_users(
                 "phone": u.phone,
                 "status": u.status,
                 "balance": balance,
+                "plan_balance": plan_balance,
+                "available_balance": balance + plan_balance,
                 "used": used,
                 "today": today,
                 "used_month": month_map.get(&uid).copied().unwrap_or(0),
-                "granted": used + balance,
+                "granted": used + balance + plan_balance,
                 "concurrency_limit": live_cl.or(u.concurrency_limit),
                 // 原始显式值(未与运行时生效值合并):编辑表单回显用,null = 继承。
                 // 若只有合并后的生效值,继承中的用户一打开编辑框就显示全局默认,
@@ -1688,6 +1695,31 @@ pub async fn provider_exists(
 }
 
 // ---- 模型(三方模型,自带上游连接)----
+
+/// GET /admin/model-names —— 可用于对话示例的对外模型名（排除向量/语音/搜索/rerank 等）。
+/// 管理端 API 文档的 curl / SDK 示例只会选这些名字，避免把 embedding 模型填进 chat 示例。
+pub async fn list_model_names(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    admin_guard(&state, &headers)?;
+    let routing = state.routing.load();
+    let gids: Vec<i64> = routing.groups.keys().copied().collect();
+    let mut names: Vec<String> = routing
+        .model_cards_union(&gids)
+        .into_iter()
+        .filter(|c| {
+            let tags = c.tags.join(" ").to_lowercase();
+            !["语音", "搜索", "asr", "speech", "transcri", "tts", "search", "向量", "embedding", "rerank"]
+                .iter()
+                .any(|kw| tags.contains(kw))
+        })
+        .map(|c| c.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(Json(json!({ "data": names })))
+}
 
 /// GET /admin/models
 pub async fn list_models(
@@ -5378,6 +5410,15 @@ mod tests {
     fn normalize_page_offset_calc() {
         let (_, _, offset) = normalize_page(Some(3), Some(10));
         assert_eq!(offset, 20); // (3-1)*10 = 20
+    }
+
+    #[test]
+    fn normalize_page_large_page_saturates_instead_of_overflowing() {
+        // page=u32::MAX 时 (page-1)*100 会溢出；必须饱和而非 panic/回绕。
+        let (page, size, offset) = normalize_page(Some(u32::MAX), Some(100));
+        assert_eq!(page, u32::MAX);
+        assert_eq!(size, 100);
+        assert_eq!(offset, u32::MAX);
     }
 
     // ---- total_pages ----

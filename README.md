@@ -37,7 +37,7 @@
 
 - 🔌 **双协议入站**：`/v1/chat/completions`（OpenAI）与 `/v1/messages`（Anthropic），流式 / 非流式，支持工具调用与多模态图片
 - 🔁 **协议互转**：客户端与上游协议不一致也透明转发，流式逐 chunk 回译——换模型不改代码
-- 🎯 **智能路由**：一个对外模型名映射多个上游，六种负载策略（加权随机/加权轮询/轮询/优先级/成本优先/延迟优先）
+- 🎯 **智能路由**：一个对外模型名映射多个上游，三种负载策略（加权随机 / 加权轮询 / 智能自适应），配合路由级优先级分档与故障转移
 - 🛡️ **故障转移 + 熔断**：失败/超时/429/5xx 自动切换候选，连续失败熔断、半开探测自愈
 - ⚡ **语义缓存**：L1 精确 + L2 相似度命中，路由级开关，命中按折扣计费
 
@@ -68,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/stoneaigc/Relay/main/deploy/install
 
 ### 方式二：离线安装（内网 / 手动下载）
 
-从 [Releases](https://github.com/stoneaigc/Relay/releases/latest) 下载 `relay-<版本>-linux-<架构>.tar.gz`（`x86_64` / `arm64`，musl 静态链接），上传服务器：
+从 [Releases](https://github.com/stoneaigc/Relay/releases/latest) 下载 `relay-v<版本>-linux-<架构>.tar.gz`（`x86_64` / `arm64`，musl 静态链接），上传服务器：
 
 ```bash
 tar xzf relay-*.tar.gz && cd relay-*/
@@ -158,7 +158,7 @@ curl http://localhost:9000/v1/chat/completions \
 |---|---|---|
 | one-api / NewAPI | Go 单二进制 | 社区规模最大的 OpenAI 协议聚合网关生态 |
 | LiteLLM | Python（Proxy + SDK） | 供应商覆盖面广，依托 Python 生态扩展 |
-| **Relay** | Rust 单二进制 | OpenAI + Anthropic **双协议原生互转**、六种负载策略与 failover、全链路请求追踪、内置门户与运营闭环、默认零外部依赖 |
+| **Relay** | Rust 单二进制 | OpenAI + Anthropic **双协议原生互转**、三种负载策略、路由优先级与 failover、全链路请求追踪、内置门户与运营闭环、默认零外部依赖 |
 
 > 各项目均在快速演进，选型请以官方文档与实测为准。
 
@@ -189,7 +189,7 @@ node scripts/bench.mjs --key rk_live_xxx [--duration 10] [--concurrency 16]
 
 ## 🗺️ 路线图
 
-- ✅ 双协议互转 + 六种负载策略 + 故障转移/熔断 · 语义缓存 · 计费管控 · 请求链路追踪 · 双前端全功能 · 双架构自动 Release
+- ✅ 双协议互转 + 三种负载策略与路由优先级 + 故障转移/熔断 · 语义缓存 · 计费管控 · 请求链路追踪 · 双前端全功能 · 双架构自动 Release
 - ✅ 上游无 usage 时的本地估算计费（流式已覆盖；非流式依赖上游返回 usage）
 - ✅ 服务条款 / 隐私政策内置独立页（`/terms`、`/privacy`）
 - ✅ 一人付（碳基圈）支付接入预留：下单前先落库、接入自检端点、上线开通清单

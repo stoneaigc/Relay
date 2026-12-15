@@ -40,6 +40,8 @@ pub struct RunTrace {
     pub final_kind: Option<String>,
     pub final_upstream_model: Option<String>,
     pub final_status: i32,
+    /// 构造阶段记录的阶段性耗时（如响应头到达时间）；写入日志时以 `total_latency_ms()`
+    /// 结算成「请求开始 → 成功/失败收口」的真实总耗时。
     pub latency_ms: u32,
     /// 请求体预览(截断到 body_preview_max_bytes)。
     pub req_preview: Option<String>,
@@ -48,6 +50,14 @@ pub struct RunTrace {
 }
 
 impl RunTrace {
+    /// 结算时刻的真实总耗时（毫秒）。流式/非流式在响应头阶段写入的 latency_ms 只是
+    /// 首包耗时；必须在 emit_* 时重新用 started.elapsed() 结算，否则性能页会把 TFB
+    /// 当成总耗时、把 TPS 算高数倍。取 max 兼容极少数提前赋值总耗时的路径。
+    fn total_latency_ms(&self) -> u32 {
+        let elapsed = self.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        self.latency_ms.max(elapsed)
+    }
+
     /// 成功结算:补 tokens 后写日志。
     pub async fn emit_success(
         &self,
@@ -67,7 +77,7 @@ impl RunTrace {
             final_kind: self.final_kind.clone(),
             final_upstream_model: self.final_upstream_model.clone(),
             final_status: self.final_status,
-            latency_ms: self.latency_ms,
+            latency_ms: self.total_latency_ms(),
             input_tokens: input,
             output_tokens: output,
             charged_tokens: charged,
@@ -92,7 +102,7 @@ impl RunTrace {
             final_kind: self.final_kind.clone(),
             final_upstream_model: self.final_upstream_model.clone(),
             final_status,
-            latency_ms: self.latency_ms,
+            latency_ms: self.total_latency_ms(),
             input_tokens: 0,
             output_tokens: 0,
             charged_tokens: 0,

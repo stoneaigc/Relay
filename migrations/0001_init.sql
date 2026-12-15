@@ -83,6 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_user ON request_logs(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_reqlog_reqid ON request_logs(request_id);
 CREATE INDEX IF NOT EXISTS idx_reqlog_status_created ON request_logs(final_status, created_at);
 CREATE INDEX IF NOT EXISTS idx_reqlog_created ON request_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_reqlog_model_created ON request_logs(requested_model, created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_user_tokens ON usage_logs(user_id, charged_tokens);
 
 CREATE TABLE IF NOT EXISTS providers (
@@ -239,4 +240,3 @@ CREATE TABLE IF NOT EXISTS admin_keys (
   last_used_at  TEXT,
   created_at    TEXT NOT NULL
 );
-

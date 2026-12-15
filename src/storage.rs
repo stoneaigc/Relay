@@ -629,6 +629,10 @@ pub async fn init_schema(pool: &Db) -> anyhow::Result<()> {    let is_pg = backe
         let _ = q!("CREATE INDEX IF NOT EXISTS idx_usage_logs_request_id ON usage_logs(request_id)")
             .execute(pool)
             .await;
+        // 模型性能页按 requested_model + created_at 窗口查询；补复合索引避免整段时间窗逐行过滤。
+        let _ = q!("CREATE INDEX IF NOT EXISTS idx_reqlog_model_created ON request_logs(requested_model, created_at)")
+            .execute(pool)
+            .await;
         // 模型防重唯一索引:旧库有重复时创建失败则跳过，幂等由 add_model 查询保证。
         let _ = q!("CREATE UNIQUE INDEX IF NOT EXISTS uniq_models_provider_model ON models(provider, upstream_model)")
             .execute(pool)
@@ -3762,6 +3766,76 @@ pub async fn usage_rows_page(
             .collect(),
         total,
     ))
+}
+
+/// 用量筛选汇总(与 `usage_rows_page` 同一筛选口径):请求数、输入/输出/计费 tokens、费用合计。
+pub async fn usage_summary(
+    pool: &Db,
+    user_id: Option<Uuid>,
+    model: Option<&str>,
+    status_ok: Option<bool>,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut having_user = String::new();
+    if user_id.is_some() {
+        having_user = " AND u.user_id = ?".to_string();
+    }
+    let mut where_clause = format!(" WHERE 1=1{having_user}");
+    if model.is_some() {
+        where_clause.push_str(" AND u.model = ?");
+    }
+    if status_ok.is_some() {
+        where_clause.push_str(if status_ok == Some(true) {
+            " AND (u.status >= 200 AND u.status < 400)"
+        } else {
+            " AND (u.status IS NULL OR u.status < 200 OR u.status >= 400)"
+        });
+    }
+    if start_ts.is_some() {
+        where_clause.push_str(" AND CAST(REPLACE(u.created_at, '@', '') AS BIGINT) >= ?");
+    }
+    if end_ts.is_some() {
+        where_clause.push_str(" AND CAST(REPLACE(u.created_at, '@', '') AS BIGINT) <= ?");
+    }
+    let sql = format!(
+        "SELECT COUNT(*) AS c,
+                CAST(COALESCE(SUM(u.input_tokens),0) AS BIGINT) AS it,
+                CAST(COALESCE(SUM(u.output_tokens),0) AS BIGINT) AS ot,
+                CAST(COALESCE(SUM(u.charged_tokens),0) AS BIGINT) AS ct,
+                COALESCE(SUM(u.cost_usd),0.0) AS cost
+         FROM usage_logs u{where_clause}"
+    );
+    fn bind_all<'q>(
+        query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
+        user_id: Option<Uuid>,
+        model: Option<&'q str>,
+        start_ts: Option<i64>,
+        end_ts: Option<i64>,
+    ) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
+        let mut query = query;
+        if let Some(uid) = user_id {
+            query = query.bind(uid.to_string());
+        }
+        if let Some(m) = model {
+            query = query.bind(m.to_string());
+        }
+        if let Some(s) = start_ts {
+            query = query.bind(s);
+        }
+        if let Some(e) = end_ts {
+            query = query.bind(e);
+        }
+        query
+    }
+    let r = bind_all(q!(&sql), user_id, model, start_ts, end_ts).fetch_one(pool).await?;
+    Ok(serde_json::json!({
+        "requests": r.get::<i64, _>("c"),
+        "input_tokens": r.get::<i64, _>("it"),
+        "output_tokens": r.get::<i64, _>("ot"),
+        "charged_tokens": r.get::<i64, _>("ct"),
+        "cost_usd": r.try_get::<Option<f64>, _>("cost").ok().flatten().unwrap_or(0.0),
+    }))
 }
 
 // ---- 统计聚合 ----

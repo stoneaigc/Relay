@@ -881,7 +881,7 @@ fn default_admin_user() -> String {
     "admin".to_string()
 }
 fn default_admin_pass() -> String {
-    "admin123".to_string()
+    "Relay@123".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]

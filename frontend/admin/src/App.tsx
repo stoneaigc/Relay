@@ -158,6 +158,16 @@ function Console({ onLogout }: { onLogout: () => void }) {
   const title = activeNav?.label ?? "";
   const groupTitle = activeNav ? NAV_GROUPS.find((g) => g.items.includes(activeNav))?.title ?? "" : "";
   const isGroups = loc.pathname.startsWith("/groups");
+  // 导航项超过一屏时（1280×680 尤其明显），路由切换后把当前项滚进可视区。
+  useEffect(() => {
+    const scroll = () => {
+      document.querySelectorAll<HTMLElement>('aside nav a[aria-current="page"]').forEach((el) => el.scrollIntoView({ block: "center" }));
+    };
+    // 字体/版本号等异步内容加载后布局可能再变一次，延迟再对齐一次。
+    const t1 = window.setTimeout(scroll, 60);
+    const t2 = window.setTimeout(scroll, 450);
+    return () => { window.clearTimeout(t1); window.clearTimeout(t2); };
+  }, [loc.pathname, mobileOpen]);
 
   // 侧边栏内容:collapsed=true 时为图标竖条(分组标题换成细分隔线,文字项转为 title 提示);
   // 移动端抽屉恒为展开态。整体沿用浮动卡片的设计语言(圆角 / 边框 / 阴影 / brand 高亮)。
@@ -183,7 +193,7 @@ function Console({ onLogout }: { onLogout: () => void }) {
           )}
         </div>
         {!collapsed && (
-          <button className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:hidden" onClick={() => setMobileOpen(false)}><X className="h-5 w-5" /></button>
+          <button className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:hidden" aria-label="关闭菜单" onClick={() => setMobileOpen(false)}><X className="h-5 w-5" /></button>
         )}
       </div>
       <nav className={cn("flex-1 space-y-0.5 overflow-y-auto pb-1 pt-1", collapsed ? "px-2" : "px-2.5")}>
@@ -260,7 +270,7 @@ function Console({ onLogout }: { onLogout: () => void }) {
       )}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-muted/50">
         <header className="flex h-16 shrink-0 items-center gap-3 border-b border-border bg-card px-4 md:px-6">
-          <button className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:hidden" onClick={() => setMobileOpen(true)}><Menu className="h-5 w-5" /></button>
+          <button className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:hidden" aria-label="打开菜单" onClick={() => setMobileOpen(true)}><Menu className="h-5 w-5" /></button>
           {/* 桌面侧边栏收起/展开开关:收起后侧边栏变纯图标竖条,偏好记 localStorage。 */}
           <button className="hidden rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:block" title={collapsed ? "展开菜单" : "收起菜单"} onClick={toggleCollapsed}>
             {collapsed ? <PanelLeftOpen className="h-5 w-5" /> : <PanelLeftClose className="h-5 w-5" />}
@@ -563,7 +573,7 @@ function UserDialog({ dlg, groups, userGroups, defaults, onClose, onSaved }: { d
         <SheetContent>
           <SheetHeader>
             <SheetTitle>{edit ? "编辑用户" : "创建用户"}</SheetTitle>
-            <SheetDescription>{edit ? `当前余额 ${edit.balance.toLocaleString()} tokens` : "密码留空将自动生成 16 位初始密码"}</SheetDescription>
+            <SheetDescription>{edit ? `当前主余额 ${edit.balance.toLocaleString()} tokens（不含套餐余量）` : "密码留空将自动生成 16 位初始密码"}</SheetDescription>
           </SheetHeader>
           <SheetBody>
             {edit && edit.password_changed === false && edit.initial_password && (
@@ -780,6 +790,11 @@ function TrendCard() {
 }
 
 /// 概览排行条形图(ECharts 横向条形图,与「用量分布」同视觉语言);替代原统计表格,条尾直显 tokens 与调用次数。
+/** ECharts HTML tooltip 使用 innerHTML；所有来自用户/配置/上游的标签必须先 HTML 转义，防止存储型 XSS。 */
+function escHtml(v: unknown): string {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+}
+
 function RankBars({ rows }: { rows: { label: string; used: number; calls: number }[] }) {
   const border = cssVar("--color-border", "#e4e4e7");
   const muted = cssVar("--color-muted-foreground", "#71717a");
@@ -794,7 +809,7 @@ function RankBars({ rows }: { rows: { label: string; used: number; calls: number
         const p = Array.isArray(params) ? params[0] : params;
         const r = sorted[p.dataIndex];
         if (!r) return "";
-        return `<b>${r.label}</b><br/>${p.marker} ${r.used.toLocaleString()} tokens<br/><span style="color:${muted}">${r.calls.toLocaleString()} 次调用 · 占比 ${p.percent}%</span>`;
+        return `<b>${escHtml(r.label)}</b><br/>${p.marker} ${r.used.toLocaleString()} tokens<br/><span style="color:${muted}">${r.calls.toLocaleString()} 次调用 · 占比 ${p.percent}%</span>`;
       },
     },
     xAxis: { type: "value", splitLine: { show: false }, axisLabel: { show: false }, axisLine: { show: false }, axisTick: { show: false } },
@@ -1020,10 +1035,10 @@ function UsersPanel({ onAuthErr }: { onAuthErr: () => void }) {
     <div className="space-y-5">
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between gap-3">
-            <CardTitle className="text-base">所有用户({total})</CardTitle>
-            <div className="flex items-center gap-2">
-              <Input className="w-56" placeholder="搜索用户名 / 手机号 / ID" value={q} onChange={(e) => onSearch(e.target.value)} />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle className="whitespace-nowrap text-base">所有用户({total})</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input className="w-full sm:w-56" placeholder="搜索用户名 / 手机号 / ID" value={q} onChange={(e) => onSearch(e.target.value)} />
               <Button size="sm" onClick={() => setUserDlg({ edit: null })}><Plus className="h-4 w-4" />创建用户</Button>
             </div>
           </div>
@@ -1033,7 +1048,7 @@ function UsersPanel({ onAuthErr }: { onAuthErr: () => void }) {
             <TableHeader>
               <TableRow>
                 <TableHead>用户</TableHead><TableHead>来源</TableHead><TableHead>总量</TableHead><TableHead>已用</TableHead>
-                <TableHead>今日</TableHead><TableHead>预算</TableHead><TableHead>余额</TableHead><TableHead>并发</TableHead>
+                <TableHead>今日</TableHead><TableHead>预算</TableHead><TableHead title="可用余额 = 主余额 + 套餐余量(与门户概览一致)">可用余额</TableHead><TableHead>并发</TableHead>
                 <TableHead>模型组</TableHead><TableHead>用户组</TableHead><TableHead>状态</TableHead><TableHead className="text-right">操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -1062,7 +1077,15 @@ function UsersPanel({ onAuthErr }: { onAuthErr: () => void }) {
                     </div>
                   </TableCell>
                   <TableCell className="mono">
-                    <span className={cn(u.balance < 0 && "font-semibold text-destructive")}>{u.balance.toLocaleString()}</span>
+                    {(() => {
+                      const avail = u.available_balance ?? u.balance;
+                      const plan = u.plan_balance ?? 0;
+                      return (
+                        <span title={`主余额 ${u.balance.toLocaleString()} + 套餐余量 ${plan.toLocaleString()}`} className={cn(avail < 0 && "font-semibold text-destructive")}>
+                          {avail.toLocaleString()}
+                        </span>
+                      );
+                    })()}
                   </TableCell>
                   <TableCell>
                     {u.concurrency_limit == null
@@ -1086,9 +1109,9 @@ function UsersPanel({ onAuthErr }: { onAuthErr: () => void }) {
                     </select>
                   </TableCell>
                   <TableCell>
-                    {/* 欠费(余额为负)优先展示:余额<=0 后端已拒绝调用,负数说明最后一笔大请求击穿了零余额 */}
-                    {u.balance < 0
-                      ? <Badge variant="destructive" title="余额已为负,继续调用会被拒绝;请充值或调增额度">欠费</Badge>
+                    {/* 欠费以「可用余额(主余额+套餐余量)」为准；只看主余额会在有套餐余量时误报欠费。 */}
+                    {(u.available_balance ?? u.balance) <= 0
+                      ? <Badge variant="destructive" title="可用余额（主余额 + 套餐余量）已用完，继续调用会被拒绝">欠费</Badge>
                       : u.status === 0 ? <Badge variant="success">正常</Badge> : <Badge variant="muted">禁用</Badge>}
                   </TableCell>
                   <TableCell>
@@ -2253,9 +2276,9 @@ function ModelsPanel() {
     <div className="space-y-5">
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between gap-3">
-            <CardTitle className="text-base">上游供应商({pageMeta.total})</CardTitle>
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle className="whitespace-nowrap text-base">上游供应商({pageMeta.total})</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
               <Button variant="outline" size="sm" onClick={reloadProviders} disabled={refreshing} title="重新拉取供应商、健康状态与已展开的模型清单">
                 <RefreshCw className={cn("h-4 w-4", refreshing && "animate-spin")} />刷新
               </Button>
@@ -2280,8 +2303,8 @@ function ModelsPanel() {
           {providers.map((p) => (
             <div key={p.name} className="rounded-lg border">
               {/* Provider 头部 */}
-              <div className="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-muted/50" onClick={() => toggleExpand(p.name)}>
-                <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 cursor-pointer hover:bg-muted/50" onClick={() => toggleExpand(p.name)}>
+                <div className="flex min-w-0 items-center gap-3">
                   <input type="checkbox" className="h-4 w-4 shrink-0 rounded border-input"
                     title="勾选该上游(配合顶部删除所选批量删除)"
                     aria-label={`选择上游: ${providerDisplayName(p)}`}
@@ -2289,15 +2312,15 @@ function ModelsPanel() {
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => toggleProviderSelect(p.name, e.target.checked)} />
                   <Zap className="h-4 w-4 text-primary" />
-                  <div>
+                  <div className="min-w-0">
                     <div className="flex items-center gap-2 text-sm font-medium">
                       {providerDisplayName(p)}
                       <HealthBadge h={health[p.name]} name={providerDisplayName(p)} lastTestOk={p.last_test_ok ?? null} />
                     </div>
-                    <div className="text-xs text-muted-foreground">{p.base_url}</div>
+                    <div className="break-all text-xs text-muted-foreground">{p.base_url}</div>
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {/* 元信息组 + 操作组:三个操作(测试/编辑/删除)连续排列,不隔断 */}
                   <Badge variant="muted">{p.kind}</Badge>
                   <span className="text-xs text-muted-foreground">{p.model_count} 个模型</span>
@@ -4324,7 +4347,7 @@ function BreakdownBars({ title, rows, metric }: { title: string; rows: UsageBrea
         const r = sorted[p.dataIndex];
         if (!r) return "";
         const v = metric === "cost" ? fmtCost(r.cost_usd) : `${(r.input_tokens + r.output_tokens).toLocaleString()} tokens`;
-        return `<b>${r.label}</b><br/>${p.marker} ${v}<br/><span style="color:${muted}">${r.calls.toLocaleString()} 次调用 · 占 Top10 的 ${p.percent}%</span>`;
+        return `<b>${escHtml(r.label)}</b><br/>${p.marker} ${v}<br/><span style="color:${muted}">${r.calls.toLocaleString()} 次调用 · 占 Top10 的 ${p.percent}%</span>`;
       },
     },
     xAxis: {
@@ -6425,8 +6448,8 @@ function UpstreamsPanel() {
 
       {/* 操作条 */}
       <Card>
-        <CardHeader className="flex-row items-center justify-between gap-3 space-y-0">
-          <CardTitle className="text-base flex items-center gap-2">
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
+          <CardTitle className="text-base flex min-w-0 items-center gap-2 whitespace-nowrap">
             <Zap className="h-4 w-4 text-primary" />
             上游治理仪表盘
           </CardTitle>
@@ -6434,7 +6457,7 @@ function UpstreamsPanel() {
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
-                className="w-56 pl-8"
+                className="w-full sm:w-56 pl-8"
                 placeholder="搜 base_url / 协议 / 指纹"
                 value={q}
                 onChange={(e) => setQ(e.target.value)}

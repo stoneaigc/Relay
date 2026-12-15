@@ -47,6 +47,10 @@ export interface UserRow {
   phone: string | null;
   status: number;
   balance: number;
+  /** 套餐余量(未过期额度桶;与主余额分列) */
+  plan_balance?: number;
+  /** 可用余额 = 主余额 + 套餐余量(与门户概览「余额」同口径) */
+  available_balance?: number;
   used: number;
   today: number;
   used_month: number;
@@ -345,6 +349,7 @@ export const api = {
     req(`/admin/api/providers/${name}`, { method: "PUT", body: JSON.stringify(body) }),
 
   models: (): Promise<{ data: ModelRow[] }> => req("/admin/api/models"),
+  modelNames: (): Promise<{ data: string[] }> => req("/admin/api/model-names"),
   addModel: (body: { label?: string; kind: string; base_url: string; api_key?: string; upstream_model: string; input_price?: number | null; output_price?: number | null; display_name?: string; headers?: string; max_concurrency?: number | null }) =>
     req("/admin/api/models", { method: "POST", body: JSON.stringify(body) }),
   updateModel: (id: number, body: { kind: string; base_url: string; api_key?: string; upstream_model: string; label?: string; input_price?: number | null; output_price?: number | null; context_length?: number | null; tags?: string; description?: string | null }) =>

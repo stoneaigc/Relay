@@ -77,6 +77,49 @@ export interface ModelCard {
   description: string | null;
 }
 
+/** 单模型最近 N 小时的性能分桶（由 request_logs 聚合）。 */
+export interface ModelPerfBucket {
+  ts: number;
+  requests: number;
+  success: number;
+  failed: number;
+  aborted?: number;
+  success_rate: number | null;
+  avg_first_token_ms: number | null;
+  avg_latency_ms: number | null;
+  tps: number | null;
+  output_tokens: number;
+}
+
+export interface ModelPerformance {
+  model: string;
+  window_hours: number;
+  from_ts: number;
+  to_ts: number;
+  generated_at: number;
+  requests: number;
+  success: number;
+  failed: number;
+  aborted?: number;
+  success_rate: number | null;
+  avg_first_token_ms: number | null;
+  avg_latency_ms: number | null;
+  tps: number | null;
+  timing_samples?: number;
+  first_token_samples?: number;
+  truncated?: boolean;
+  anomalies: number;
+  buckets: ModelPerfBucket[];
+}
+
+export interface UsageSummary {
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  charged_tokens: number;
+  cost_usd: number;
+}
+
 /** 我的套餐与实时用量(limit 为 null = 不限;source = 限额来源:用户/用户组/全局默认)。 */
 export interface QuotaInfo {
   plan: { id: number; name: string } | null;
@@ -129,16 +172,26 @@ export const api = {
   rotateKey: (interface_kind: string): Promise<KeyMutationResp> =>
     req("/portal/api/keys/rotate", { method: "POST", body: JSON.stringify({ interface_kind }) }),
   models: (): Promise<{ data: ModelCard[] }> => req("/portal/api/models"),
+  modelPerformance: (model: string, hours = 24): Promise<ModelPerformance> =>
+    req(`/portal/api/model-performance?model=${encodeURIComponent(model)}&hours=${hours}`),
   summary: (): Promise<{ granted: number; used: number; balance: number }> => req("/portal/api/summary"),
   quota: (): Promise<QuotaInfo> => req("/portal/api/quota"),
   changePassword: (old_password: string, new_password: string) =>
     req("/portal/api/auth/change_password", { method: "POST", body: JSON.stringify({ old_password, new_password }) }),
   series: (days?: number): Promise<{ data: { ts: number; tokens: number; input_tokens: number; output_tokens: number; cost_usd: number; calls: number }[] }> =>
     req(`/portal/api/series${typeof days === "number" ? `?days=${days}` : ""}`),
-  usage: (page?: number, pageSize?: number): Promise<{ data: any[]; total: number; page: number; page_size: number; total_pages: number }> => {
+  usage: (
+    page?: number,
+    pageSize?: number,
+    filters?: { model?: string; status?: "ok" | "fail"; start?: number; end?: number },
+  ): Promise<{ data: any[]; summary?: UsageSummary; total: number; page: number; page_size: number; total_pages: number }> => {
     const qs = new URLSearchParams();
     if (typeof page === "number") qs.set("page", String(page));
     if (typeof pageSize === "number") qs.set("page_size", String(pageSize));
+    if (filters?.model) qs.set("model", filters.model);
+    if (filters?.status) qs.set("status", filters.status === "ok" ? "true" : "false");
+    if (typeof filters?.start === "number") qs.set("start", String(filters.start));
+    if (typeof filters?.end === "number") qs.set("end", String(filters.end));
     const s = qs.toString();
     return req(`/portal/api/usage${s ? "?" + s : ""}`);
   },

@@ -92,6 +92,202 @@ pub fn align_bucket(ts: i64, bucket_secs: i64, tz_offset_secs: i64) -> i64 {
     ((ts + tz_offset_secs).div_euclid(b) * b) - tz_offset_secs
 }
 
+/// 单模型性能统计（门户模型详情「性能」页）。
+///
+/// 数据源：`request_logs`，按本地时区对齐的最近 `hours` 个整点小时桶（含当前不足一小时）。
+/// - 只统计真实上游请求：缓存命中（final_kind = cache / semantic）属于回放，不计入；
+/// - 成功率：final_status == 200 为成功；499（客户端主动断开）单列为 aborted，不进入成功率分母；
+/// - 首字延迟：成功请求的 `first_byte_ms` 均值（流式首块从请求开始累计；非流式不计入）；
+/// - 平均延迟 / TPS 只使用耗时完整的成功请求：`first_byte_ms` 为空，或 `latency_ms >= first_byte_ms`。
+///   旧版本流式日志的 `latency_ms` 实际是响应头耗时（可能小于 first_byte_ms），这类行仍计入
+///   请求数与首字延迟，但不参与延迟/TPS，避免把首字等待时间误当总耗时；v0.8.0 起保存真实总耗时。
+/// - 生成耗时：流式为 latency_ms - first_byte_ms（单块返回时退回总耗时），非流式为 latency_ms；
+/// - TPS：有效样本的输出 tokens 总和 ÷ 生成耗时总和（秒），无有效耗时为 null；
+/// - 分页按 id 倒序聚合，单次最多读取 200,000 条；超出时返回 truncated=true，不静默截断时间窗。
+pub async fn model_performance(
+    db: &Db,
+    model: &str,
+    hours: u32,
+    tz_offset_secs: i64,
+) -> anyhow::Result<serde_json::Value> {
+    use sqlx::Row;
+
+    let hours = hours.clamp(1, 168);
+    let now = now_secs();
+    let cur_bucket = align_bucket(now, 3600, tz_offset_secs);
+    let first_bucket = cur_bucket - (hours as i64 - 1) * 3600;
+    // 统计区间与小时桶完全对齐：最早桶包含整小时，而不是把半个小时的旧数据并入第一个桶。
+    let from = first_bucket;
+
+    #[derive(Default, Clone)]
+    struct Acc {
+        requests: u64,
+        success: u64,
+        failed: u64,
+        aborted: u64,
+        latency_sum_ms: f64,
+        latency_n: u64,
+        first_sum_ms: f64,
+        first_n: u64,
+        output_tokens: u64,
+        gen_ms: f64,
+    }
+    impl Acc {
+        fn push(&mut self, status: i64, latency_ms: i64, first_byte_ms: Option<i64>, output_tokens: i64) {
+            self.requests += 1;
+            if status == 499 {
+                self.aborted += 1;
+                return;
+            }
+            if status != 200 {
+                self.failed += 1;
+                return;
+            }
+            self.success += 1;
+            if let Some(fb) = first_byte_ms {
+                self.first_sum_ms += fb as f64;
+                self.first_n += 1;
+            }
+            // 只有总耗时可信的行才参与平均延迟 / TPS；旧日志中 first_byte_ms > latency_ms 的
+            // 行说明 latency_ms 是响应头耗时而不是总耗时，不参与这两项，避免虚假高 TPS。
+            let timing_valid = first_byte_ms.map_or(true, |fb| latency_ms >= fb);
+            if !timing_valid {
+                return;
+            }
+            self.latency_sum_ms += latency_ms as f64;
+            self.latency_n += 1;
+            if output_tokens > 0 {
+                let gen = match first_byte_ms {
+                    Some(fb) if latency_ms > fb => latency_ms - fb,
+                    _ => latency_ms,
+                };
+                if gen > 0 {
+                    self.output_tokens += output_tokens as u64;
+                    self.gen_ms += gen as f64;
+                }
+            }
+        }
+        fn success_rate(&self) -> Option<f64> {
+            let completed = self.success + self.failed;
+            (completed > 0).then(|| (self.success as f64 * 100.0 / completed as f64 * 100.0).round() / 100.0)
+        }
+        fn avg_latency_ms(&self) -> Option<f64> {
+            (self.latency_n > 0).then(|| (self.latency_sum_ms / self.latency_n as f64 * 10.0).round() / 10.0)
+        }
+        fn avg_first_token_ms(&self) -> Option<f64> {
+            (self.first_n > 0).then(|| (self.first_sum_ms / self.first_n as f64 * 10.0).round() / 10.0)
+        }
+        fn tps(&self) -> Option<f64> {
+            (self.gen_ms > 0.0).then(|| (self.output_tokens as f64 / (self.gen_ms / 1000.0) * 10.0).round() / 10.0)
+        }
+    }
+
+    const PAGE: i64 = 5000;
+    const MAX_ROWS: u64 = 200_000;
+    let sql = "SELECT id, final_status, final_kind, latency_ms, first_byte_ms, output_tokens, created_at \
+               FROM request_logs \
+               WHERE requested_model = ? AND created_at >= ? AND created_at <= ? AND id < ? \
+               ORDER BY id DESC LIMIT ?";
+    let mut last_id: i64 = i64::MAX;
+    let mut scanned: u64 = 0;
+    let mut truncated = false;
+    let mut buckets = vec![Acc::default(); hours as usize];
+    let mut total = Acc::default();
+    loop {
+        let rows = sqlx::query(&pq(sql))
+            .bind(model)
+            .bind(format!("@{from}"))
+            .bind(format!("@{now}"))
+            .bind(last_id)
+            .bind(PAGE)
+            .fetch_all(db)
+            .await
+            .map_err(|e| anyhow::anyhow!("query model performance: {e}"))?;
+        if rows.is_empty() {
+            break;
+        }
+        let batch_len = rows.len() as u64;
+        for r in rows {
+            last_id = r.try_get::<i64, _>("id").unwrap_or(last_id);
+            let kind: String = r
+                .try_get::<Option<String>, _>("final_kind")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            // 缓存回放只耗时几毫秒，不是模型生成性能；计入会严重抬高 TPS。
+            if matches!(kind.as_str(), "cache" | "semantic") {
+                continue;
+            }
+            let status = r.try_get::<i64, _>("final_status").unwrap_or(0);
+            let latency_ms = r.try_get::<i64, _>("latency_ms").unwrap_or(0).max(0);
+            let first_byte_ms = r
+                .try_get::<Option<i64>, _>("first_byte_ms")
+                .ok()
+                .flatten()
+                .map(|v| v.max(0));
+            let output_tokens = r.try_get::<i64, _>("output_tokens").unwrap_or(0).max(0);
+            let created: String = r.try_get("created_at").unwrap_or_default();
+            total.push(status, latency_ms, first_byte_ms, output_tokens);
+            if let Ok(ts) = created.trim().trim_start_matches('@').parse::<i64>() {
+                if ts >= first_bucket && ts <= now {
+                    let idx = ((ts - first_bucket) / 3600) as usize;
+                    if idx < buckets.len() {
+                        buckets[idx].push(status, latency_ms, first_byte_ms, output_tokens);
+                    }
+                }
+            }
+        }
+        scanned += batch_len;
+        if batch_len < PAGE as u64 {
+            break;
+        }
+        if scanned >= MAX_ROWS {
+            truncated = true;
+            break;
+        }
+    }
+    let anomalies = buckets.iter().filter(|b| b.failed > 0).count();
+    let bucket_values: Vec<serde_json::Value> = buckets
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            serde_json::json!({
+                "ts": first_bucket + i as i64 * 3600,
+                "requests": b.requests,
+                "success": b.success,
+                "failed": b.failed,
+                "aborted": b.aborted,
+                "success_rate": b.success_rate(),
+                "avg_first_token_ms": b.avg_first_token_ms(),
+                "avg_latency_ms": b.avg_latency_ms(),
+                "tps": b.tps(),
+                "output_tokens": b.output_tokens,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "model": model,
+        "window_hours": hours,
+        "from_ts": from,
+        "to_ts": now,
+        "generated_at": now,
+        "requests": total.requests,
+        "success": total.success,
+        "failed": total.failed,
+        "aborted": total.aborted,
+        "success_rate": total.success_rate(),
+        "avg_first_token_ms": total.avg_first_token_ms(),
+        "avg_latency_ms": total.avg_latency_ms(),
+        "tps": total.tps(),
+        "timing_samples": total.latency_n,
+        "first_token_samples": total.first_n,
+        "anomalies": anomalies,
+        "truncated": truncated,
+        "buckets": bucket_values,
+    }))
+}
+
 /// 请求链路日志的存储后端抽象。
 pub trait RequestLogStore: Send + Sync {
     fn write(
@@ -1202,5 +1398,77 @@ mod tests {
         let got = store.recent(&LogFilter::default(), 10, 0).await.unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].request_id, "req_recent");
+    }
+
+    #[tokio::test]
+    async fn model_performance_aggregates_first_token_and_tps() {
+        let db = reqlog_test_db().await;
+        let store = SqliteRequestLogStore::new(db.clone());
+        let now = now_secs();
+        let mut a = body_log("perf_ok1", None, None);
+        a.requested_model = "m-perf".into();
+        a.final_status = 200;
+        a.latency_ms = 1000;
+        a.first_byte_ms = Some(100);
+        a.output_tokens = 900;
+        a.ts = now - 60;
+        let mut b = body_log("perf_ok2", None, None);
+        b.requested_model = "m-perf".into();
+        b.final_status = 200;
+        b.latency_ms = 2000;
+        b.first_byte_ms = Some(500);
+        b.output_tokens = 1500;
+        b.ts = now - 120;
+        let mut c = body_log("perf_fail", None, None);
+        c.requested_model = "m-perf".into();
+        c.final_status = 500;
+        c.latency_ms = 300;
+        c.ts = now - 60;
+        let mut d = body_log("perf_other", None, None);
+        d.requested_model = "other".into();
+        d.ts = now - 60;
+        // 旧版本语义：latency_ms 是响应头耗时(100)，first_byte_ms 是首块累计(500)。
+        // 计入请求成功与首字延迟，但不得参与平均延迟 / TPS（否则 TPS 会虚高）。
+        let mut e = body_log("perf_legacy_header_latency", None, None);
+        e.requested_model = "m-perf".into();
+        e.final_status = 200;
+        e.latency_ms = 100;
+        e.first_byte_ms = Some(500);
+        e.output_tokens = 2000;
+        e.ts = now - 60;
+        // 缓存命中是回放，不是模型生成；即使 output_tokens 很大、latency 只有 2ms 也必须跳过。
+        let mut f = body_log("perf_cache_hit", None, None);
+        f.requested_model = "m-perf".into();
+        f.final_kind = Some("cache".into());
+        f.final_status = 200;
+        f.latency_ms = 2;
+        f.output_tokens = 5000;
+        f.ts = now - 60;
+        // 客户端主动断开(499)单列 aborted，不算上游失败。
+        let mut g = body_log("perf_client_aborted", None, None);
+        g.requested_model = "m-perf".into();
+        g.final_status = 499;
+        g.latency_ms = 800;
+        g.ts = now - 60;
+        store.write_batch(vec![a, b, c, d, e, f, g]).await.unwrap();
+
+        let v = model_performance(&db, "m-perf", 24, 0).await.unwrap();
+        assert_eq!(v["requests"], 5);
+        assert_eq!(v["success"], 3);
+        assert_eq!(v["failed"], 1);
+        assert_eq!(v["aborted"], 1);
+        assert!((v["success_rate"].as_f64().unwrap() - 75.0).abs() < 0.01);
+        assert_eq!(v["avg_first_token_ms"].as_f64().unwrap(), 366.7);
+        assert_eq!(v["avg_latency_ms"].as_f64().unwrap(), 1500.0);
+        // 生成总耗时 (1000-100)+(2000-500)=2400ms，输出 900+1500=2400 tokens → 1000 t/s
+        assert_eq!(v["tps"].as_f64().unwrap(), 1000.0);
+        assert_eq!(v["timing_samples"], 2);
+        assert_eq!(v["first_token_samples"], 3);
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["anomalies"], 1);
+        let buckets = v["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 24);
+        assert_eq!(buckets.iter().map(|x| x["requests"].as_u64().unwrap()).sum::<u64>(), 5);
+        assert!(buckets.iter().any(|x| x["requests"].as_u64().unwrap() > 0 && x["avg_first_token_ms"].is_number()));
     }
 }

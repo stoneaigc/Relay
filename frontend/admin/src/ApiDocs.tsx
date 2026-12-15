@@ -1,14 +1,29 @@
-import { useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 import { BookOpen, Check, Copy, KeyRound, ShieldCheck, TerminalSquare } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { copyText } from "./clipboard";
-import { SITE_PREFIX } from "./api";
+import { api, SITE_PREFIX } from "./api";
 
 // 网关地址由当前页面地址推导(同源),避免硬编码 localhost:9000 导致部署后示例不可用。
 const BASE = `${window.location.origin}${SITE_PREFIX}`;
+
+// 示例模型名通过 Context 下发（不再用模块级可变状态，避免文案与代码块不一致）。
+const ModelNameContext = createContext("chat");
+/** 只接受可安全嵌入 JSON / Python / JS / curl 示例的模型名；异常字符回退占位名，防示例注入。 */
+function safeModelName(n: string | null | undefined): string | null {
+  return n && /^[A-Za-z0-9._:\/@-]{1,128}$/.test(n) ? n : null;
+}
+function applyModel(s: string, model: string) {
+  if (!model || model === "chat") return s;
+  return s
+    .replace(/"model": "chat"/g, () => `"model": "${model}"`)
+    .replace(/model="chat"/g, () => `model="${model}"`)
+    .replace(/model: "chat"/g, () => `model: "${model}"`)
+    .replace(/"id": "chat"/g, () => `"id": "${model}"`);
+}
 
 const OPENAI_CURL = `curl ${BASE}/v1/chat/completions \\
   -H "Authorization: Bearer rk_live_xxx" \\
@@ -230,13 +245,15 @@ function CopyBtn({ code }: { code: string }) {
 }
 
 function CodeBlock({ title, code }: { title: string; code: string }) {
+  const model = useContext(ModelNameContext);
+  const shown = applyModel(code, model);
   return (
     <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5">
         <span className="font-mono text-[11px] uppercase tracking-wide text-zinc-400">{title}</span>
-        <CopyBtn code={code} />
+        <CopyBtn code={shown} />
       </div>
-      <pre className="overflow-x-auto p-4 font-mono text-[12.5px] leading-relaxed text-zinc-100">{code}</pre>
+      <pre className="overflow-x-auto p-4 font-mono text-[12.5px] leading-relaxed text-zinc-100">{shown}</pre>
     </div>
   );
 }
@@ -244,6 +261,8 @@ function CodeBlock({ title, code }: { title: string; code: string }) {
 function LangTabs({ tabs }: { tabs: { label: string; code: string }[] }) {
   const [active, setActive] = useState(0);
   const cur = tabs[Math.min(active, tabs.length - 1)];
+  const model = useContext(ModelNameContext);
+  const shown = applyModel(cur.code, model);
   return (
     <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between border-b border-white/10 px-2 py-1.5">
@@ -261,9 +280,9 @@ function LangTabs({ tabs }: { tabs: { label: string; code: string }[] }) {
             </button>
           ))}
         </div>
-        <CopyBtn code={cur.code} />
+        <CopyBtn code={shown} />
       </div>
-      <pre className="overflow-x-auto p-4 font-mono text-[12.5px] leading-relaxed text-zinc-100">{cur.code}</pre>
+      <pre className="overflow-x-auto p-4 font-mono text-[12.5px] leading-relaxed text-zinc-100">{shown}</pre>
     </div>
   );
 }
@@ -304,7 +323,19 @@ function Section({ id, title, desc, children }: { id: string; title: string; des
 }
 
 export default function ApiDocsPanel() {
+  const [modelName, setModelName] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    api.modelNames()
+      .then((r) => {
+        const n = (r.data ?? []).map(safeModelName).find((x): x is string => !!x);
+        if (!cancelled) setModelName(n ?? "");
+      })
+      .catch(() => { /* 拉取失败时保留占位名，文案也改为提示用户替换 */ });
+    return () => { cancelled = true; };
+  }, []);
   return (
+    <ModelNameContext.Provider value={modelName || "chat"}>
     <div className="mx-auto max-w-4xl space-y-5">
       <div className="flex flex-wrap items-center gap-3">
         <h1 className="flex items-center gap-2 text-lg font-bold">
@@ -339,6 +370,9 @@ export default function ApiDocsPanel() {
         ]} />
         <p className="text-sm text-muted-foreground">
           <K>model</K> 填管理后台「模型组」里的<b>对外模型名</b>;同名多条路由按权重 / 优先级自动分流,上游是 OpenAI 还是 Anthropic 由网关透明互转。
+          {modelName
+            ? <>下面示例默认使用当前第一个可用的对外对话模型 <K>{modelName}</K>。</>
+            : <>下面示例使用占位模型名 <K>chat</K>，请替换为模型组中实际可用的对外对话模型名。</>}
         </p>
       </Section>
 
@@ -510,5 +544,6 @@ export default function ApiDocsPanel() {
         <CodeBlock title="Prometheus 抓取配置" code={PROM_CONFIG} />
       </Section>
     </div>
+    </ModelNameContext.Provider>
   );
 }

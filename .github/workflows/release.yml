@@ -21,7 +21,19 @@ env:
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
 
 jobs:
+  # 发布前质量门禁：tag 推送不触发 CI 工作流，因此 Release 自身必须先跑全量后端测试。
+  test:
+    name: 发布前测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test --locked
+        run: cargo test --locked
+
   package:
+    needs: test
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

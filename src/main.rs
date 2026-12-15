@@ -454,6 +454,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/keys", get(portal::list_keys).post(portal::create_key))
         .route("/keys/rotate", post(portal::rotate_key))
         .route("/models", get(portal::models))
+        .route("/model-performance", get(portal::model_performance))
         .route("/chat", post(portal::chat))
         .route("/usage", get(portal::usage))
         .route("/series", get(portal::series))
@@ -507,6 +508,7 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::delete(admin::delete_reward_task).patch(admin::update_reward_task),
         )
         .route("/models", get(admin::list_models).post(admin::add_model))
+        .route("/model-names", get(admin::list_model_names))
         .route("/models/fetch-list", post(admin::fetch_model_list))
         .route("/models/batch", post(admin::add_models_batch))
         .route("/models/batch-delete", post(admin::delete_models_batch))

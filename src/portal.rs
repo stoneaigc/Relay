@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::state::{AppState, KeyEntry, UserState};
-use crate::admin::{PageQuery, normalize_page, total_pages};
+use crate::admin::{UsageQuery, normalize_page, total_pages};
 use crate::{jwt, storage};
 
 /// 校验门户会话,返回 user_id。
@@ -787,6 +787,41 @@ pub async fn models(
     Ok(Json(json!({ "data": data })))
 }
 
+#[derive(Deserialize)]
+pub struct ModelPerformanceQuery {
+    pub model: Option<String>,
+    #[serde(default)]
+    pub hours: Option<u32>,
+}
+
+/// GET /portal/model-performance?model=&hours= —— 门户模型详情的「性能」页数据。
+/// 只允许查看当前用户模型组内可达的对外模型；数据源为 request_logs 小时级聚合。
+pub async fn model_performance(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<ModelPerformanceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let uid = portal_user(&state, &headers)?;
+    let model = q.model.as_deref().unwrap_or("").trim();
+    if model.is_empty() {
+        return Err(ApiError::BadRequest("model 不能为空".into()));
+    }
+    let allowed = {
+        let routing = state.routing.load();
+        let gids = state.user(&uid).map(|u| u.resolve_group_ids(&routing)).unwrap_or_default();
+        let cards = routing.model_cards_union(&gids);
+        cards.iter().any(|c| c.name == model)
+    };
+    if !allowed {
+        return Err(ApiError::BadRequest("模型不存在或当前不可用".into()));
+    }
+    let hours = q.hours.unwrap_or(24).clamp(1, 168);
+    let data = crate::reqlog::model_performance(&state.db, model, hours, state.tz_offset_secs as i64)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(data))
+}
+
 /// POST /portal/chat —— 门户对话客户端入口(JWT 鉴权,复用数据面管线)。
 pub async fn chat(
     State(state): State<Arc<AppState>>,
@@ -900,15 +935,28 @@ pub async fn claim_reward(
 pub async fn usage(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<PageQuery>,
+    axum::extract::Query(q): axum::extract::Query<UsageQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let uid = portal_user(&state, &headers)?;
     let (page, page_size, offset) = normalize_page(q.page, q.page_size);
-    let (rows, total) = storage::usage_rows_page(&state.db, Some(uid), page_size as i64, offset as i64, None, None, None, None)
+    let (rows, total) = storage::usage_rows_page(
+        &state.db,
+        Some(uid),
+        page_size as i64,
+        offset as i64,
+        q.model.as_deref(),
+        q.status,
+        q.start,
+        q.end,
+    )
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let summary = storage::usage_summary(&state.db, Some(uid), q.model.as_deref(), q.status, q.start, q.end)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({
         "data": rows,
+        "summary": summary,
         "page": page,
         "page_size": page_size,
         "total": total,

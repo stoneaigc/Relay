@@ -7,7 +7,7 @@ import {
   Gauge, Zap, Timer, CalendarDays, KeySquare, Eye, EyeOff, ShieldCheck, Sparkles, Square, Trash2, ShoppingCart, Search,
   PanelLeftClose, PanelLeftOpen, ChevronRight,
 } from "lucide-react";
-import { api, getToken, clearToken, healthz, SITE_PREFIX, KeyInfo, ModelCard, QuotaInfo, PlanCard, MyOrder, chatStream, ChatMsg, RewardInfo, RewardClaim, RewardTask, EvidenceType, makeCostFormatter } from "./api";
+import { api, getToken, clearToken, healthz, SITE_PREFIX, KeyInfo, ModelCard, ModelPerformance, UsageSummary, QuotaInfo, PlanCard, MyOrder, chatStream, ChatMsg, RewardInfo, RewardClaim, RewardTask, EvidenceType, makeCostFormatter } from "./api";
 import { copyText } from "./clipboard";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -30,6 +30,18 @@ const APP_BASE = (() => {
 })();
 
 const fmtDay = (ts: number) => { const d = new Date(ts * 1000); return `${d.getMonth() + 1}/${d.getDate()}`; };
+const csvCell = (v: unknown) => {
+  let s = v == null ? "" : String(v);
+  // Excel 会把 = + - @ 开头的文本当公式执行；仅对字符串字段加前导单引号，数值保持原样。
+  if (typeof v === "string" && /^\s*[=+\-@]/.test(s)) s = "'" + s;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+/** 顶栏余额的保守缩写（向下取整，避免 1,600 显示成 2K 这种高报）；精确值放在 title。 */
+const fmtBalanceShort = (n: number) => {
+  if (n >= 1_000_000) return `${(Math.floor(n / 100_000) / 10).toFixed(1)}M`;
+  if (n >= 1_000) return `${(Math.floor(n / 100) / 10).toFixed(1)}K`;
+  return n.toLocaleString();
+};
 
 /** Key 脱敏展示:仅保留前缀与后缀,中间以 **** 遮蔽(与管理端同一规则)。 */
 function maskKey(plain: string): string {
@@ -137,8 +149,182 @@ function AccSection({ title, defaultOpen, children }: { title: string; defaultOp
   );
 }
 
+/** 模型详情「性能」Tab：最近 24 小时 request_logs 聚合（TPS / 首字延迟 / 成功率 / 趋势）。 */
+function ModelPerformancePanel({ name }: { name: string }) {
+  const [perf, setPerf] = useState<ModelPerformance | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  const load = () => {
+    setLoading(true);
+    setErr("");
+    api.modelPerformance(name, 24)
+      .then((d) => setPerf(d))
+      .catch((e: any) => setErr(e?.message || "加载性能数据失败"))
+      .finally(() => setLoading(false));
+  };
+  useEffect(() => { load(); }, [name]);
+
+  const border = cssVar("--color-border", "#e4e4e7");
+  const muted = cssVar("--color-muted-foreground", "#71717a");
+  const fmtMs = (v: number | null) => (v == null ? "—" : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`);
+  const fmtRate = (v: number | null) => (v == null ? "—" : `${v.toFixed(2)}%`);
+  const fmtTps = (v: number | null) => (v == null ? "—" : `${v.toFixed(1)} t/s`);
+
+  if (loading) {
+    return <div className="px-4 py-12 text-center text-sm text-muted-foreground">正在加载性能数据…</div>;
+  }
+  if (err) {
+    return (
+      <div className="px-4 py-12 text-center">
+        <p className="text-sm text-destructive">{err}</p>
+        <Button variant="outline" size="sm" className="mt-3 gap-1.5" onClick={load}><RefreshCw className="h-3.5 w-3.5" />重试</Button>
+      </div>
+    );
+  }
+  if (!perf || perf.requests === 0) {
+    return (
+      <div className="px-4 py-12 text-center text-sm text-muted-foreground">
+        <Gauge className="mx-auto mb-3 h-8 w-8 opacity-40" />
+        最近 24 小时暂无调用数据
+        <div className="mt-1 text-xs">发起一次对话或 API 调用后，这里会显示延迟、TPS 与成功率。</div>
+        <Button variant="outline" size="sm" className="mt-3 gap-1.5" onClick={load}><RefreshCw className="h-3.5 w-3.5" />刷新</Button>
+      </div>
+    );
+  }
+
+  const buckets = perf.buckets ?? [];
+  const hourLabels = buckets.map((b) => {
+    const d = new Date(b.ts * 1000);
+    return `${String(d.getHours()).padStart(2, "0")}:00`;
+  });
+  const hasLatency = buckets.some((b) => b.avg_first_token_ms != null);
+  const hasAvailability = buckets.some((b) => b.success_rate != null);
+
+  const latencyOption: EChartsCoreOption = {
+    grid: { left: 8, right: 10, top: 26, bottom: 0, containLabel: true },
+    tooltip: {
+      trigger: "axis",
+      confine: true,
+      formatter: (params: any) => {
+        const p = Array.isArray(params) ? params[0] : params;
+        const v = p?.value;
+        return `${p?.axisValue ?? ""}<br/>${p?.marker ?? ""} 首字延迟 <b>${v == null ? "暂无数据" : fmtMs(Number(v))}</b>`;
+      },
+    },
+    xAxis: {
+      type: "category", data: hourLabels, boundaryGap: false,
+      axisTick: { show: false }, axisLine: { lineStyle: { color: border } },
+      axisLabel: { color: muted, fontSize: 10, interval: 3 },
+    },
+    yAxis: {
+      type: "value", name: "ms", nameTextStyle: { color: muted, fontSize: 10 },
+      splitLine: { lineStyle: { type: "dashed", color: border } },
+      axisLabel: { color: muted, fontSize: 10 },
+    },
+    series: [{
+      type: "line", data: buckets.map((b) => b.avg_first_token_ms), smooth: true, connectNulls: false,
+      symbol: "circle", symbolSize: 4, lineStyle: { width: 2, color: "#6366f1" }, itemStyle: { color: "#6366f1" },
+      areaStyle: { color: "rgba(99,102,241,0.08)" },
+    }],
+  };
+  const availabilityOption: EChartsCoreOption = {
+    grid: { left: 8, right: 10, top: 26, bottom: 0, containLabel: true },
+    tooltip: {
+      trigger: "axis",
+      confine: true,
+      formatter: (params: any) => {
+        const p = Array.isArray(params) ? params[0] : params;
+        const v = p?.value;
+        return `${p?.axisValue ?? ""}<br/>${p?.marker ?? ""} 成功率 <b>${v == null ? "暂无数据" : fmtRate(Number(v))}</b>`;
+      },
+    },
+    xAxis: {
+      type: "category", data: hourLabels, boundaryGap: false,
+      axisTick: { show: false }, axisLine: { lineStyle: { color: border } },
+      axisLabel: { color: muted, fontSize: 10, interval: 3 },
+    },
+    yAxis: {
+      type: "value", min: 0, max: 100, name: "%", nameTextStyle: { color: muted, fontSize: 10 },
+      splitLine: { lineStyle: { type: "dashed", color: border } },
+      axisLabel: { color: muted, fontSize: 10, formatter: "{value}%" },
+    },
+    series: [{
+      type: "line", data: buckets.map((b) => b.success_rate), smooth: true, connectNulls: false,
+      symbol: "circle", symbolSize: 4, lineStyle: { width: 2, color: "#10b981" }, itemStyle: { color: "#10b981" },
+      areaStyle: { color: "rgba(16,185,129,0.10)" },
+    }],
+  };
+
+  return (
+    <div className="space-y-4 px-4 py-4">
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <div className="text-sm font-medium text-foreground">性能</div>
+          <div className="text-xs text-muted-foreground">最近 {perf.window_hours} 小时 · 来自请求日志</div>
+        </div>
+        <Button variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs text-muted-foreground" onClick={load}>
+          <RefreshCw className="h-3.5 w-3.5" />刷新
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-3 gap-2">
+        {[
+          { icon: Gauge, label: "TPS", value: fmtTps(perf.tps), hint: "持续每秒 Token 数" },
+          { icon: Timer, label: "首字延迟", value: fmtMs(perf.avg_first_token_ms), hint: "流式首块平均" },
+          { icon: CheckCircle2, label: "成功率", value: fmtRate(perf.success_rate), hint: "final_status = 200" },
+        ].map((k) => (
+          <div key={k.label} className="rounded-lg border bg-muted/20 px-2.5 py-2.5">
+            <div className="flex items-center gap-1 text-[0.7rem] text-muted-foreground"><k.icon className="h-3.5 w-3.5" />{k.label}</div>
+            <div className="mono mt-1 text-[0.95rem] font-semibold text-foreground">{k.value}</div>
+            <div className="mt-0.5 truncate text-[0.65rem] text-muted-foreground" title={k.hint}>{k.hint}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="overflow-hidden rounded-lg border">
+        <div className="grid grid-cols-4 border-b bg-muted/30 px-3 py-2 text-[0.7rem] text-muted-foreground">
+          <span>TPS</span><span>平均首字延迟</span><span>平均延迟</span><span>成功率</span>
+        </div>
+        <div className="mono grid grid-cols-4 px-3 py-2 text-xs text-foreground">
+          <span>{fmtTps(perf.tps)}</span><span>{fmtMs(perf.avg_first_token_ms)}</span><span>{fmtMs(perf.avg_latency_ms)}</span><span>{fmtRate(perf.success_rate)}</span>
+        </div>
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="text-sm font-medium text-foreground">延迟趋势（最近 24 小时）</div>
+          <span className="text-[0.7rem] text-muted-foreground">平均首 Token 延迟</span>
+        </div>
+        {hasLatency ? <EChart option={latencyOption} height={180} /> : <p className="py-6 text-center text-xs text-muted-foreground">暂无首字延迟数据（仅统计流式请求）</p>}
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="text-sm font-medium text-foreground">可用率（最近 24 小时）</div>
+          <span className="text-[0.7rem] text-muted-foreground">成功率 {fmtRate(perf.success_rate)}{perf.anomalies > 0 ? ` · ${perf.anomalies} 个异常桶` : ""}</span>
+        </div>
+        {hasAvailability ? <EChart option={availabilityOption} height={160} /> : <p className="py-6 text-center text-xs text-muted-foreground">暂无可用率数据</p>}
+      </div>
+
+      <p className="text-[0.7rem] leading-5 text-muted-foreground">
+        样本 {perf.requests.toLocaleString()} 次上游请求（成功 {perf.success.toLocaleString()} / 失败 {perf.failed.toLocaleString()}
+        {perf.aborted ? ` / 客户端取消 ${perf.aborted.toLocaleString()}` : ""}）；缓存命中不计入。
+        延迟 / TPS 有效样本 {perf.timing_samples != null ? perf.timing_samples.toLocaleString() : "—"} 次{perf.first_token_samples != null ? `，首字延迟 ${perf.first_token_samples.toLocaleString()} 次` : ""}。
+        TPS = 输出 tokens ÷ 生成耗时（单块返回时按总耗时计算）；首字延迟仅统计流式请求；数据按小时分桶，暂无数据的时段不绘制。
+      </p>
+      {perf.truncated && (
+        <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[0.7rem] leading-5 text-amber-700">
+          请求量较大，当前仅统计最新 200,000 条；请缩短统计时长以获得完整结果。
+        </p>
+      )}
+    </div>
+  );
+}
+
 /// 模型详情右侧抽屉:点击卡片从右侧滑出,内容按手风琴分区(介绍 / 规格与计费 / 连接方式 / 调用示例)。
 function ModelDetailSheet({ m, onClose }: { m: ModelCard | null; onClose: () => void }) {
+  const [tab, setTab] = useState<"overview" | "performance" | "api">("overview");
+  useEffect(() => { setTab("overview"); }, [m?.name]);
   const baseUrl = `${window.location.origin}${SITE_PREFIX}/v1`;
   const ctx = m?.context_length != null && m.context_length > 0
     ? (m.context_length >= 1_000_000
@@ -206,7 +392,20 @@ function ModelDetailSheet({ m, onClose }: { m: ModelCard | null; onClose: () => 
                 <X className="h-5 w-5" />
               </button>
             </div>
+            <div className="flex shrink-0 items-center gap-1 border-b border-border px-3 py-2">
+              {([["overview", "概览"], ["performance", "性能"], ["api", "API"]] as const).map(([k, label]) => (
+                <button key={k} type="button" onClick={() => setTab(k)}
+                  className={cn(
+                    "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
+                    tab === k ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                  )}>
+                  {label}
+                </button>
+              ))}
+            </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
+              {tab === "overview" && (
+                <>
               <AccSection title="模型介绍" defaultOpen>
                 <p className="text-[0.85rem] leading-relaxed text-muted-foreground">
                   {m.description || "暂无介绍。"}
@@ -240,6 +439,13 @@ function ModelDetailSheet({ m, onClose }: { m: ModelCard | null; onClose: () => 
                   )}
                 </div>
               </AccSection>
+                </>
+              )}
+              {tab === "performance" && (
+                <ModelPerformancePanel key={m.name} name={m.name} />
+              )}
+              {tab === "api" && (
+                <>
               <AccSection title="连接方式">
                 <div className="space-y-2.5">
                   <div>
@@ -290,6 +496,8 @@ function ModelDetailSheet({ m, onClose }: { m: ModelCard | null; onClose: () => 
                     </p>
                   </div>
                 </AccSection>
+              )}
+                </>
               )}
             </div>
           </>
@@ -808,6 +1016,17 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   const [usageTotal, setUsageTotal] = useState(0);
   const [usagePage, setUsagePage] = useState(1);
   const [usagePageSize, setUsagePageSize] = useState(20);
+  const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
+  const [usageModel, setUsageModel] = useState("");
+  const [usageDays, setUsageDays] = useState<number | null>(null);
+  const [usageStatus, setUsageStatus] = useState<"all" | "ok" | "fail">("all");
+  const [usageExporting, setUsageExporting] = useState(false);
+  const [usageExportErr, setUsageExportErr] = useState("");
+  const [usageErr, setUsageErr] = useState("");
+  // 快速切换筛选时丢弃先发后至的旧响应，避免表格/汇总与当前筛选条件错位。
+  const usageReqSeq = useRef(0);
+  const [booted, setBooted] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(() => localStorage.getItem("relay_portal_onboarding_dismissed") === "1");
   const [models, setModels] = useState<ModelCard[]>([]);
   const [series, setSeries] = useState<SeriesPoint[]>([]);
   const [seriesDays, setSeriesDays] = useState(30);
@@ -837,12 +1056,81 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
     : effectiveSection === "keys" ? "API 密钥" : effectiveSection === "usage" ? "对话日志" : effectiveSection === "docs" ? "API 文档" : "概览";
 
   const loadUsage = async () => {
+    const seq = ++usageReqSeq.current;
+    setUsageErr("");
     try {
-      const u = await api.usage(usagePage, usagePageSize);
-      setUsage(u.data); setUsageTotal(u.total);
-    } catch (e: any) { if (String(e.message).includes("auth")) onLogout(); }
+      const now = Math.floor(Date.now() / 1000);
+      const u = await api.usage(usagePage, usagePageSize, {
+        model: usageModel || undefined,
+        status: usageStatus === "all" ? undefined : usageStatus,
+        start: usageDays ? now - usageDays * 86400 : undefined,
+        end: usageDays ? now : undefined,
+      });
+      if (seq !== usageReqSeq.current) return;
+      setUsage(u.data); setUsageTotal(u.total); setUsageSummary(u.summary ?? null);
+    } catch (e: any) {
+      if (seq !== usageReqSeq.current) return;
+      if (String(e.message).includes("auth")) { onLogout(); return; }
+      // 失败时不能把旧表格/旧汇总继续挂在新的筛选条件下。
+      setUsage([]); setUsageTotal(0); setUsageSummary(null);
+      setUsageErr(e?.message || "加载失败，请稍后重试");
+    }
   };
-  useEffect(() => { loadUsage(); }, [usagePage, usagePageSize]);
+  useEffect(() => { loadUsage(); }, [usagePage, usagePageSize, usageModel, usageDays, usageStatus]);
+  useEffect(() => { setUsageExportErr(""); }, [usageModel, usageDays, usageStatus]);
+
+  const exportUsageCsv = async () => {
+    if (usageExporting) return;
+    setUsageExporting(true);
+    setUsageExportErr("");
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const filters = {
+        model: usageModel || undefined,
+        status: usageStatus === "all" ? undefined : usageStatus,
+        start: usageDays ? now - usageDays * 86400 : undefined,
+        // 导出期间冻结上界：即使有新调用写入，分页结果也保持一致。
+        end: now,
+      };
+      const pageSize = 100;
+      const first = await api.usage(1, pageSize, filters);
+      const total = first.total ?? 0;
+      if (total > 5000) {
+        setUsageExportErr(`筛选结果共 ${total.toLocaleString()} 条，单次最多导出 5,000 条，请缩小时间范围后再试`);
+        return;
+      }
+      const all: any[] = [...first.data];
+      const pages = Math.min(first.total_pages || 1, 50);
+      for (let p = 2; p <= pages; p++) {
+        const r = await api.usage(p, pageSize, filters);
+        all.push(...r.data);
+      }
+      const header = ["时间", "模型", "供应商", "输入tokens", "输出tokens", "计费tokens", "倍率", "耗时(ms)", "费用(USD)", "状态", "缓存命中"];
+      const lines = all.map((r) => {
+        const raw = String(r.created_at ?? "").replace(/^@/, "");
+        const tsMs = /^\d+$/.test(raw) ? Number(raw) * 1000 : NaN;
+        const d = isFinite(tsMs) ? new Date(tsMs) : (r.created_at ? new Date(r.created_at) : null);
+        const time = d && !isNaN(d.getTime()) ? d.toLocaleString("zh-CN", { hour12: false }) : String(r.created_at ?? "");
+        return [time, r.model ?? "", r.provider ?? "", r.input_tokens ?? 0, r.output_tokens ?? 0, r.charged_tokens ?? 0,
+          r.bill_multiplier ?? "", r.latency_ms ?? "", r.cost_usd ?? 0, r.status ?? "",
+          r.kind === "cache" ? "精确" : r.kind === "semantic" ? "语义" : ""];
+      });
+      const csv = "\uFEFF" + [header, ...lines].map((row) => row.map(csvCell).join(",")).join("\r\n");
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const nowDate = new Date();
+      const pad2 = (n: number) => String(n).padStart(2, "0");
+      const stamp = `${nowDate.getFullYear()}${pad2(nowDate.getMonth() + 1)}${pad2(nowDate.getDate())}-${pad2(nowDate.getHours())}${pad2(nowDate.getMinutes())}`;
+      a.href = url; a.download = `relay-usage-${stamp}.csv`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e: any) {
+      setUsageExportErr(e?.message || "导出失败");
+    } finally {
+      setUsageExporting(false);
+    }
+  };
 
   const [loadErr, setLoadErr] = useState("");
   const refresh = async () => {
@@ -858,6 +1146,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
     if (q.status === "fulfilled") setQuota(q.value);
     const failed = all.filter((r) => r.status === "rejected").length;
     setLoadErr(failed ? `有 ${failed} 项数据加载失败,其余内容已正常显示。` : "");
+    setBooted(true);
   };
   useEffect(() => { refresh(); }, []);
 
@@ -888,6 +1177,22 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   const sumIn = series.reduce((a, p) => a + (p.input_tokens ?? 0), 0);
   const sumOut = series.reduce((a, p) => a + (p.output_tokens ?? 0), 0);
   const sumCalls = series.reduce((a, p) => a + (p.calls ?? 0), 0);
+
+  // 新用户引导:三步均完成后自动隐藏;用户也可手动隐藏并记住(本机)。
+  const onboardingSteps = [
+    { title: "创建 API 密钥", desc: "生成一把 Key，用于调用模型接口", done: keys.length > 0, path: "/keys", icon: KeyRound },
+    { title: "获取额度", desc: "领取套餐或充值，开始使用", done: !!summary && summary.balance > 0, path: "/recharge", icon: ShoppingCart },
+    // 使用累计已用 tokens（summary.used）而不是筛选后的日志 total：筛选 0 条不应让进度倒退，
+    // 且在门户对话结束后 ChatView 的 onSent=refresh 会刷新 summary，自动点亮此步骤。
+    { title: "发送第一个请求", desc: "在门户对话，或用自己的 Key 调用", done: !!summary && summary.used > 0, path: "/chat", icon: MessageSquare },
+  ];
+  const onboardingVisible = booted && !onboardingDismissed && !onboardingSteps.every((s) => s.done);
+  const quickActions = [
+    { label: "创建 API 密钥", desc: "生成 / 查看 API 密钥", path: "/keys", icon: KeyRound },
+    { label: "查看对话日志", desc: "用量、耗时与费用", path: "/usage", icon: Receipt },
+    { label: "充值 / 套餐", desc: "购买或领取套餐", path: "/recharge", icon: ShoppingCart },
+    { label: "模型广场", desc: "查看模型与计费", path: "/models", icon: Boxes },
+  ];
 
   // 桌面侧边栏收起态:与管理端同款交互(顶栏开关 + localStorage 记忆)。
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("relay_portal_sidebar_collapsed") === "1");
@@ -998,12 +1303,24 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-muted/50">
         <header className="flex h-16 shrink-0 items-center gap-3 border-b border-border bg-card px-4 md:px-6">
-          <button className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:hidden" onClick={() => setMobileOpen(true)}><Menu className="h-5 w-5" /></button>
+          <button className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:hidden" aria-label="打开菜单" onClick={() => setMobileOpen(true)}><Menu className="h-5 w-5" /></button>
           {/* 桌面侧边栏收起/展开开关:与管理端同款。 */}
           <button className="hidden rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted md:block" title={collapsed ? "展开菜单" : "收起菜单"} onClick={toggleCollapsed}>
             {collapsed ? <PanelLeftOpen className="h-5 w-5" /> : <PanelLeftClose className="h-5 w-5" />}
           </button>
           <h1 className="truncate text-[15px] font-semibold tracking-tight text-foreground">{title}</h1>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {summary && (
+              <button type="button" onClick={() => navigate("/recharge")} title={`可用余额 ${summary.balance.toLocaleString()} tokens（点击查看/充值）`}
+                className="inline-flex items-center gap-1.5 rounded-lg border bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
+                <span>余额</span>
+                <span className={cn("mono font-semibold", summary.balance < 0 ? "text-destructive" : "text-foreground")}>
+                  {summary.balance < 0 ? `欠费 ${fmtBalanceShort(Math.abs(summary.balance))}` : fmtBalanceShort(summary.balance)}
+                </span>
+                {summary.balance === 0 && <span className="font-medium text-destructive">已用完</span>}
+              </button>
+            )}
+          </div>
         </header>
 
         {loadErr && (
@@ -1051,6 +1368,61 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
                       余额已用完{summary.balance < 0 ? "(已欠费)" : ""},调用接口会被拒绝;请联系管理员充值或前往「奖励」页领取 token。
                     </div>
                   )}
+                  {onboardingVisible && (
+                    <Card>
+                      <CardHeader>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <CardTitle className="text-base">开始使用</CardTitle>
+                            <p className="mt-1 text-xs text-muted-foreground">几分钟内完成首次调用：{onboardingSteps.filter((s) => s.done).length}/3 已完成</p>
+                          </div>
+                          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground"
+                            onClick={() => { localStorage.setItem("relay_portal_onboarding_dismissed", "1"); setOnboardingDismissed(true); }}>
+                            隐藏引导
+                          </Button>
+                        </div>
+                      </CardHeader>
+                      <CardContent>
+                        <div className="grid gap-2 md:grid-cols-3">
+                          {onboardingSteps.map((s, i) => (
+                            <button key={s.title} type="button" onClick={() => navigate(s.path)}
+                              className={cn("group flex flex-col rounded-xl border p-3 text-left transition-colors hover:border-primary/40 hover:bg-accent/40",
+                                s.done && "border-success/30 bg-success/5")}>
+                              <div className="flex items-center justify-between">
+                                <span className={cn("inline-flex h-6 w-6 items-center justify-center rounded-full text-[0.7rem] font-semibold",
+                                  s.done ? "bg-success/15 text-success" : "bg-primary/10 text-primary")}>
+                                  {s.done ? <Check className="h-3.5 w-3.5" /> : i + 1}
+                                </span>
+                                <ChevronRight className="h-4 w-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+                              </div>
+                              <div className="mt-2 flex items-center gap-1.5 text-sm font-medium text-foreground">
+                                <s.icon className="h-3.5 w-3.5 text-muted-foreground" />{s.title}
+                              </div>
+                              <div className="mt-0.5 text-xs text-muted-foreground">{s.desc}</div>
+                            </button>
+                          ))}
+                        </div>
+                      </CardContent>
+                    </Card>
+                  )}
+                  <Card>
+                    <CardHeader><CardTitle className="text-base">快捷操作</CardTitle></CardHeader>
+                    <CardContent>
+                      <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                        {quickActions.map((a) => (
+                          <button key={a.label} type="button" onClick={() => navigate(a.path)}
+                            className="group flex items-center gap-3 rounded-xl border p-3 text-left transition-colors hover:border-primary/40 hover:bg-accent/40">
+                            <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><a.icon className="h-4 w-4" /></span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-medium text-foreground">{a.label}</span>
+                              <span className="block truncate text-xs text-muted-foreground">{a.desc}</span>
+                            </span>
+                            <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+                          </button>
+                        ))}
+                      </div>
+                    </CardContent>
+                  </Card>
                   <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
                     <QuotaCell icon={Gauge} label="并发" limit={quota?.concurrency.limit ?? null} used={quota?.concurrency.used ?? 0} hint={quota?.concurrency.source} />
                     <QuotaCell icon={Zap} label="RPM · 次/分" limit={quota?.rpm.limit ?? null} used={quota?.rpm.used ?? 0} hint={quota?.rpm.source} />
@@ -1117,9 +1489,64 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
                 <RewardsView />
               ) : (
                 <Card>
-                  <CardHeader><CardTitle className="text-base">对话日志({usageTotal})</CardTitle></CardHeader>
+                  <CardHeader>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <CardTitle className="text-base">对话日志({usageTotal})</CardTitle>
+                      <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs" disabled={usageExporting} onClick={exportUsageCsv}>
+                        {usageExporting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Receipt className="h-3.5 w-3.5" />}导出 CSV
+                      </Button>
+                    </div>
+                  </CardHeader>
                   <CardContent>
-                    {usage.length === 0 ? <p className="text-sm text-muted-foreground">暂无调用记录</p> : (
+                    <div className="mb-3 flex flex-wrap items-center gap-2">
+                      <select value={usageModel} onChange={(e) => { setUsageModel(e.target.value); setUsagePage(1); }} aria-label="按模型筛选"
+                        className="h-8 rounded-lg border border-input bg-card px-2 text-xs">
+                        <option value="">全部模型</option>
+                        {models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
+                      </select>
+                      <select value={usageDays ?? ""} onChange={(e) => { setUsageDays(e.target.value ? Number(e.target.value) : null); setUsagePage(1); }} aria-label="按时间范围筛选"
+                        className="h-8 rounded-lg border border-input bg-card px-2 text-xs">
+                        <option value="">全部时间</option>
+                        <option value="1">最近 24 小时</option>
+                        <option value="7">最近 7 天</option>
+                        <option value="30">最近 30 天</option>
+                      </select>
+                      <select value={usageStatus} onChange={(e) => { setUsageStatus(e.target.value as "all" | "ok" | "fail"); setUsagePage(1); }} aria-label="按状态筛选"
+                        className="h-8 rounded-lg border border-input bg-card px-2 text-xs">
+                        <option value="all">全部状态</option>
+                        <option value="ok">仅成功</option>
+                        <option value="fail">仅失败</option>
+                      </select>
+                      {(usageModel || usageDays || usageStatus !== "all") && (
+                        <Button variant="ghost" size="sm" className="h-8 text-xs text-muted-foreground"
+                          onClick={() => { setUsageModel(""); setUsageDays(null); setUsageStatus("all"); setUsagePage(1); }}>重置筛选</Button>
+                      )}
+                      {usageExportErr && <span className="text-xs text-destructive">{usageExportErr}</span>}
+                    </div>
+                    {usageSummary && usageSummary.requests > 0 && (
+                      <div className="mb-3 grid grid-cols-2 gap-2 md:grid-cols-5">
+                        {[
+                          { label: "请求数", value: usageSummary.requests.toLocaleString() },
+                          { label: "输入 tokens", value: usageSummary.input_tokens.toLocaleString() },
+                          { label: "输出 tokens", value: usageSummary.output_tokens.toLocaleString() },
+                          { label: "计费 tokens", value: usageSummary.charged_tokens.toLocaleString() },
+                          { label: "费用合计", value: fmtCost(usageSummary.cost_usd) },
+                        ].map((s) => (
+                          <div key={s.label} className="rounded-lg border bg-muted/30 px-3 py-2">
+                            <div className="text-[0.7rem] text-muted-foreground">{s.label}</div>
+                            <div className="mono mt-0.5 text-xs font-semibold text-foreground">{s.value}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {usageErr ? (
+                      <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-sm text-destructive">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span>加载调用日志失败：{usageErr}</span>
+                          <Button variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={loadUsage}><RefreshCw className="h-3 w-3" />重试</Button>
+                        </div>
+                      </div>
+                    ) : usage.length === 0 ? <p className="text-sm text-muted-foreground">{usageModel || usageDays || usageStatus !== "all" ? "暂无符合筛选条件的调用记录" : "暂无调用记录"}</p> : (
                       <Table>
                         <TableHeader>
                           <TableRow>
@@ -1317,9 +1744,27 @@ function ChatView({ models, onSent }: { models: string[]; onSent: () => void }) 
       <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-auto">
         <div className="mx-auto max-w-3xl space-y-5 p-4 md:p-6">
           {msgs.length === 0 ? (
-            <div className="pt-20 text-center text-sm text-muted-foreground">
+            <div className="pt-14 text-center text-sm text-muted-foreground">
               <MessageSquare className="mx-auto mb-3 h-8 w-8 opacity-40" />
-              开始和模型对话吧 — 对话经网关真实计费,按 tokens 记入「对话日志」。
+              <div>开始和模型对话吧 — 对话经网关真实计费,按 tokens 记入「对话日志」。</div>
+              <div className="mx-auto mt-5 grid max-w-lg grid-cols-2 gap-2 text-left">
+                {[
+                  { icon: Gauge, title: "分析数据", desc: "让模型帮你找规律、给结论", prompt: "请帮我分析以下数据，并给出关键结论：\n" },
+                  { icon: BookOpen, title: "总结文本", desc: "提炼要点、压缩成摘要", prompt: "请总结以下内容的核心要点：\n" },
+                  { icon: Code2, title: "写代码", desc: "生成脚本、函数或排查问题", prompt: "请帮我写一段代码，实现以下需求：\n" },
+                  { icon: Lightbulb, title: "获取建议", desc: "针对一个问题头脑风暴", prompt: "请就以下主题给我 3 条可执行的建议：\n" },
+                ].map((s) => (
+                  <button key={s.title} type="button" onClick={() => setInput(s.prompt)}
+                    className="group flex items-start gap-2.5 rounded-xl border bg-card p-3 text-left transition-colors hover:border-primary/40 hover:bg-accent/40">
+                    <s.icon className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">{s.title}</span>
+                      <span className="mt-0.5 block text-[0.7rem] leading-4 text-muted-foreground">{s.desc}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 text-[0.7rem] text-muted-foreground">点击后填入输入框，可修改后再发送；发送会按 tokens 真实计费。</div>
             </div>
           ) : msgs.map((m, i) => (
             <div key={i} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
