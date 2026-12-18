@@ -51,7 +51,7 @@
 
 - 🔍 **请求链路追踪**：每次请求的候选顺序、failover 链、tokens、请求/响应体预览全留痕，失败标红
 - 📈 **指标**：ECharts 仪表盘 + Prometheus `/metrics` 导出
-- 🔐 **安全**：登录防爆破、入站校验、上游错误脱敏；链路日志支持 SQLite / Elasticsearch 存储（主数据库另可选 PostgreSQL）
+- 🔐 **安全**：登录防爆破、服务端签发的用户/管理员角色边界与门户切换控制、入站校验、上游错误脱敏；链路日志支持 SQLite / Elasticsearch 存储（主数据库另可选 PostgreSQL）
 
 ---
 
