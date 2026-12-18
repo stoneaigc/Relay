@@ -415,9 +415,12 @@ $("f-login").addEventListener("submit", async (ev) => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((data && data.error && data.error.message) || "登录失败");
     if (data.role === "admin") {
+      localStorage.removeItem("relay_portal_token");
       localStorage.setItem("relay_admin_token", data.token);
       location.href = "admin/";
     } else {
+      // 同一浏览器切换为普通用户登录时,必须清掉上一个管理员留下的管理端会话。
+      localStorage.removeItem("relay_admin_token");
       localStorage.setItem("relay_portal_token", data.token);
       location.href = "portal/";
     }
@@ -495,6 +498,7 @@ $("f-register").addEventListener("submit", async (ev) => {
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((d && d.error && d.error.message) || "注册失败");
+    localStorage.removeItem("relay_admin_token");
     localStorage.setItem("relay_portal_token", d.token);
     location.href = "portal/";
   } catch (e) {
@@ -514,6 +518,7 @@ $("f-reset").addEventListener("submit", async (ev) => {
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((d && d.error && d.error.message) || "重置失败");
+    localStorage.removeItem("relay_admin_token");
     localStorage.setItem("relay_portal_token", d.token);
     location.href = "portal/";
   } catch (e) {

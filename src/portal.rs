@@ -17,9 +17,15 @@ use crate::{jwt, storage};
 
 /// 校验门户会话,返回 user_id。
 fn portal_user(state: &AppState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
+    portal_session(state, headers).map(|(uid, _)| uid)
+}
+
+/// 校验门户会话,同时返回已验签的声明供读取服务端签发的角色。
+fn portal_session(state: &AppState, headers: &HeaderMap) -> Result<(Uuid, jwt::Claims), ApiError> {
     let cfg = state.config();
     let claims = jwt::from_headers(&cfg.auth.jwt_secret, headers, "portal")?;
-    Uuid::parse_str(&claims.sub).map_err(|_| ApiError::Unauthorized)
+    let uid = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::Unauthorized)?;
+    Ok((uid, claims))
 }
 
 fn now_secs() -> i64 {
@@ -486,21 +492,15 @@ pub async fn me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let uid = portal_user(&state, &headers)?;
+    let (uid, claims) = portal_session(&state, &headers)?;
     let row = storage::get_user(&state.db, uid)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or(ApiError::InvalidKey)?;
     let balance = state.user(&uid).map(|u| u.balance()).unwrap_or(row.token_balance);
-    // 管理员身份:经「进入用户门户」SSO 创建的账号(source=admin),
-    // 或用户名与管理员账号名一致。用于在门户侧边栏显示「返回管理端」。
-    let cfg = state.config();
-    let is_admin = row.source.as_deref() == Some("admin")
-        || row
-            .username
-            .as_deref()
-            .map(|u| u == cfg.admin.username)
-            .unwrap_or(false);
+    // 只认服务端为管理员 SSO 门户令牌签入的 role。普通登录和后台创建的用户
+    // 即使 source=admin 也固定为 user,避免仅凭注册来源或用户名误放切换入口。
+    let is_admin = claims.role == "admin";
     Ok(Json(json!({
         "id": row.id,
         "phone": row.phone,

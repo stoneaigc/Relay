@@ -272,10 +272,9 @@ pub async fn portal_sso(
             (id, true)
         }
     };
-    let token = jwt::issue(
+    let token = jwt::issue_portal_for_admin(
         &cfg.auth.jwt_secret.clone(),
         &id.to_string(),
-        "portal",
         cfg.auth.session_ttl_secs,
     )?;
     Ok(Json(json!({

@@ -6,7 +6,7 @@
 > **维护规则**：每次改动合入 `main` 后，更新下面「当前阶段」、把做完的条目移到「已完成」并补一行证据；
 > 新增待办写进「待办」。条目状态只有三种：`待做` / `进行中` / `已完成`。
 
-最近更新：2026-12-16
+最近更新：2026-12-18
 
 ## 当前阶段
 
@@ -33,10 +33,11 @@
 | 门户 | 模型详情改为「概览 / 性能 / API」三 Tab；性能页展示 TPS、首字延迟、成功率、平均延迟、近 24 小时延迟趋势与可用率曲线，并给出样本数、有效延迟样本数与异常桶提示 | 新增 `GET /portal/api/model-performance`（聚合 `request_logs`，校验模型权限）；`model_performance_aggregates_first_token_and_tps` 单测；修复口径后实测新流式请求 `latency_ms=1066 / first_byte_ms=296 / output_tokens=73` → TPS 94.8 t/s，样本平均首字 399.5ms、成功率 100%，2 个图表正常渲染（`_analysis/release-verify.json`、`_analysis/ux/`） |
 | 门户 | 概览新手三步引导（创建 Key → 获取额度 → 发送请求，可隐藏并本机记住）、快捷操作卡、顶栏常驻余额与「已用完」状态；对话空态 4 个入门提示词（点击只填入输入框，不自动发送） | 临时新用户实测「开始使用 1/3 已完成」与三步卡可见（验证后已删除该用户）；已有用户引导自动隐藏；Playwright 检查快捷操作/顶栏余额/提示词填充通过 |
 | 门户 | 对话日志支持按模型 / 时间范围 / 状态筛选，返回筛选汇总（请求数、输入/输出/计费 tokens、费用）并支持导出 CSV（按当前筛选导出全部页，含 BOM） | `/portal/api/usage` 复用 `UsageQuery` 并返回 `summary`；实测模型筛选与 CSV 下载，表头 `时间,模型,供应商,输入tokens,...` 正常 |
+| 权限 | 统一登录明确区分 `user` / `admin` 角色：普通用户只进入门户；管理员从后台切换门户时由服务端签名携带 `role=admin`，只有该门户会话显示「返回管理端」；普通登录同步清除同浏览器残留的管理员令牌 | 新增 2 条 JWT 边界单测：管理员门户令牌仍不能跨 `kind` 调用管理端 API，普通门户登录保持 `role=user`；`cargo test --locked` 318 项全过；Playwright 实测普通用户直访 `/admin/` 被送回 `/login`，管理员后台→门户→后台闭环通过，1440×900 / 1280×680 / 390×844 三视口无横向溢出 |
 | 后台体验 | 390 移动端用户管理 / 上游与模型 / 上游监控头部不再竖排或出屏，供应商卡片操作换行；侧栏切换路由后自动将当前项滚入可视区；菜单按钮补 aria-label；管理端 API 文档示例模型动态为当前第一个对外模型（`f2c-deepseek-v4-flash`） | 390 下三页 `outer.scrollWidth=390`、主按钮均在视口内；1280×680 设置页 active 菜单 `visible=true`；`/admin/docs` 实测显示当前模型且无 `"model": "chat"` |
 | 后台体验 | 用户管理「可用余额」显示主余额 + 套餐余量，新增 `plan_balance` / `available_balance` 字段，`granted` 含套餐余量；编辑抽屉注明「当前主余额不含套餐余量」 | 实测 admin 用户行显示可用余额 11,399,539，与门户概览「余额」口径一致；管理端 API 文档示例已验证 |
 | 验证 | 三视口全量自动化 UI 走查：27 个路由 × 3 视口（1440×900 / 1280×680 / 390×844）= 81 次页面访问 + 模型性能/引导/日志/后台专项检查 | Playwright 实测：0 页面级横向溢出、0 标题竖排、0 按钮出屏、8/8 侧栏 active 可见、控制台仅 1 条 `/favicon.svg` 404；报告与截图见 `_analysis/ui-walkthrough/walkthrough-report.md`（临时测试用户已删除） |
-| 质量与安全 | 红队对抗性审查并修复：性能指标改用请求收口时的真实总耗时；缓存命中/499/旧日志异常耗时分别排除或单列；小时桶与统计窗口对齐；分页聚合 200,000 条并返回 `truncated`；复合索引；管理端 ECharts tooltip HTML 转义修复存储型 XSS；CSV 公式注入/筛选竞态/静默截断；API 文档示例模型安全选型与替换；超大 page 溢出；日志加载错误与新手引导状态修复 | `cargo test --locked` 316 项全过（lib 55 + bin 245 + integration 16）；`_analysis/release-verify.json` 实测新流式请求真实耗时/首字/TPS、大 page 返回 200、缺 model 返回 JSON 400、管理端文档仅显示真实对话模型；release.yml 已增加发布前测试 job |
+| 质量与安全 | 红队对抗性审查并修复：性能指标改用请求收口时的真实总耗时；缓存命中/499/旧日志异常耗时分别排除或单列；小时桶与统计窗口对齐；分页聚合 200,000 条并返回 `truncated`；复合索引；管理端 ECharts tooltip HTML 转义修复存储型 XSS；CSV 公式注入/筛选竞态/静默截断；API 文档示例模型安全选型与替换；超大 page 溢出；日志加载错误与新手引导状态修复 | `cargo test --locked` 318 项全过（lib 55 + bin 247 + integration 16）；`_analysis/release-verify.json` 实测新流式请求真实耗时/首字/TPS、大 page 返回 200、缺 model 返回 JSON 400、管理端文档仅显示真实对话模型；release.yml 已增加发布前测试 job |
 
 ## 待办
 
@@ -86,7 +87,7 @@
 改动合入前应在本地跑通：
 
 ```bash
-# 后端:55(lib) + 245(bin) + 16(integration)
+# 后端:55(lib) + 247(bin) + 16(integration)
 cargo test
 
 # 前端(改动哪个构建哪个)
