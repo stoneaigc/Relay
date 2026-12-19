@@ -22,10 +22,33 @@ pub const K_USER: &str = "email.username";
 pub const K_FROM: &str = "email.from";
 pub const K_PASS_ENC: &str = "email.password_enc";
 
-/// 手机号注册开关("true"/"false",缺省 true)。
+/// 门户公开注册总开关("true"/"false",缺省 false;安全默认关闭)。
+pub const K_PORTAL_REGISTRATION_ENABLED: &str = "portal.registration_enabled";
+/// 手机号注册开关("true"/"false",缺省 false;还需总注册开关开启)。
 pub const K_PORTAL_PHONE_REGISTER: &str = "portal.phone_register_enabled";
 /// 门户 API Key 审批开关("true"/"false",缺省 false;开启后新 Key 需管理员批准才可用)。
 pub const K_PORTAL_KEY_APPROVAL: &str = "portal.key_approval_required";
+
+/// GitHub OAuth App 快捷登录(均可在管理后台页面化配置)。
+pub const GITHUB_OAUTH_PREFIX: &str = "github_oauth.";
+pub const K_GO_ENABLED: &str = "github_oauth.enabled";
+pub const K_GO_CLIENT_ID: &str = "github_oauth.client_id";
+pub const K_GO_CLIENT_SECRET_ENC: &str = "github_oauth.client_secret_enc";
+pub const K_GO_REDIRECT_URI: &str = "github_oauth.redirect_uri";
+
+pub fn has_github_client_secret(kv: &HashMap<String, String>) -> bool {
+    kv.get(K_GO_CLIENT_SECRET_ENC).map(|s| !s.is_empty()).unwrap_or(false)
+}
+
+/// 把 DB 的 github_oauth.* 覆盖到内存 Config;client_secret 加密存储并在此解密。
+pub fn apply_github_oauth_settings(cfg: &mut Config, kv: &HashMap<String, String>, secret: &str) {
+    if let Some(v) = kv.get(K_GO_ENABLED) { cfg.github_oauth.enabled = v == "true"; }
+    if let Some(v) = kv.get(K_GO_CLIENT_ID) { cfg.github_oauth.client_id = v.clone(); }
+    if let Some(v) = kv.get(K_GO_REDIRECT_URI) { cfg.github_oauth.redirect_uri = v.clone(); }
+    if let Some(v) = kv.get(K_GO_CLIENT_SECRET_ENC) {
+        cfg.github_oauth.client_secret = decrypt(secret, v).unwrap_or_default();
+    }
+}
 
 /// settings 表里短信网关相关 key(gateway_headers 含密钥,加密存)。
 pub const SMS_PREFIX: &str = "sms.";

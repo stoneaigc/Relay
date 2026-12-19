@@ -3573,11 +3573,16 @@ pub async fn get_portal_settings(
         .get(crate::settings::K_PORTAL_REWARDS_ENABLED)
         .map(|v| v == "true")
         .unwrap_or(false);
-    // 手机号注册开关:缺省 true。
+    let registration_enabled = kv
+        .get(crate::settings::K_PORTAL_REGISTRATION_ENABLED)
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    // 手机号注册开关:缺省 false(还需总注册开关开启)。
     let phone_register_enabled = kv
         .get(crate::settings::K_PORTAL_PHONE_REGISTER)
-        .map(|v| v != "false")
-        .unwrap_or(true);
+        .map(|v| v == "true")
+        .unwrap_or(false)
+        && registration_enabled;
     // 门户 Key 审批开关:缺省 false。
     let key_approval_required = kv
         .get(crate::settings::K_PORTAL_KEY_APPROVAL)
@@ -3585,6 +3590,7 @@ pub async fn get_portal_settings(
         .unwrap_or(false);
     Ok(Json(json!({
         "rewards_enabled": rewards_enabled,
+        "registration_enabled": registration_enabled,
         "phone_register_enabled": phone_register_enabled,
         "key_approval_required": key_approval_required,
     })))
@@ -3593,7 +3599,9 @@ pub async fn get_portal_settings(
 #[derive(Deserialize)]
 pub struct PortalSettingsBody {
     pub rewards_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    pub registration_enabled: bool,
+    #[serde(default)]
     pub phone_register_enabled: bool,
     #[serde(default)]
     pub key_approval_required: bool,
@@ -3661,7 +3669,19 @@ pub async fn save_portal_settings(
     Json(body): Json<PortalSettingsBody>,
 ) -> Result<Json<Value>, ApiError> {
     admin_guard(&state, &headers)?;
+    if body.registration_enabled {
+        let cfg = state.config();
+        if !cfg.email.enabled() && !cfg.server.dev_mode {
+            return Err(ApiError::BadRequest("开启公开注册前请先配置并测试 SMTP 邮箱服务".into()));
+        }
+    }
+    if body.phone_register_enabled && !body.registration_enabled {
+        return Err(ApiError::BadRequest("开启手机号注册前请先开启公开注册".into()));
+    }
     storage::set_setting(&state.db, crate::settings::K_PORTAL_REWARDS_ENABLED, &body.rewards_enabled.to_string())
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    storage::set_setting(&state.db, crate::settings::K_PORTAL_REGISTRATION_ENABLED, &body.registration_enabled.to_string())
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     storage::set_setting(&state.db, crate::settings::K_PORTAL_PHONE_REGISTER, &body.phone_register_enabled.to_string())
@@ -4225,6 +4245,65 @@ pub async fn save_email_settings(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// GET /admin/settings/github-oauth -- GitHub OAuth App 配置(Client Secret 不回显)。
+pub async fn get_github_oauth_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    admin_guard(&state, &headers)?;
+    let kv = storage::load_settings(&state.db, crate::settings::GITHUB_OAUTH_PREFIX).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let cfg = state.config().github_oauth.clone();
+    Ok(Json(json!({
+        "enabled": cfg.enabled,
+        "client_id": cfg.client_id,
+        "redirect_uri": cfg.redirect_uri,
+        "has_secret": crate::settings::has_github_client_secret(&kv) || !cfg.client_secret.is_empty(),
+        "ready": cfg.ready(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct GithubOAuthSettingsBody {
+    pub enabled: bool,
+    #[serde(default)]
+    pub client_id: String,
+    /// 留空 = 保持已有 Secret;填写则加密覆盖。
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub redirect_uri: String,
+}
+
+/// POST /admin/settings/github-oauth -- 保存并即时热更新 Config;Secret 加密入库且不返回。
+pub async fn save_github_oauth_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<GithubOAuthSettingsBody>) -> Result<Json<Value>, ApiError> {
+    admin_guard(&state, &headers)?;
+    let client_id = body.client_id.trim().to_string();
+    let redirect_uri = body.redirect_uri.trim().to_string();
+    let new_secret = body.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if body.enabled {
+        if client_id.is_empty() { return Err(ApiError::BadRequest("启用 GitHub 登录前请填写 Client ID".into())); }
+        if new_secret.is_none() && state.config().github_oauth.client_secret.is_empty() { return Err(ApiError::BadRequest("启用 GitHub 登录前请填写 Client Secret".into())); }
+        let u = url::Url::parse(&redirect_uri).map_err(|_| ApiError::BadRequest("回调地址不是合法 URL".into()))?;
+        if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() || u.fragment().is_some() {
+            return Err(ApiError::BadRequest("回调地址必须是 http/https URL 且不能带 # 片段".into()));
+        }
+    }
+    let secret_key = state.config().auth.jwt_secret.clone();
+    let mut items = vec![
+        (crate::settings::K_GO_ENABLED.to_string(), body.enabled.to_string()),
+        (crate::settings::K_GO_CLIENT_ID.to_string(), client_id),
+        (crate::settings::K_GO_REDIRECT_URI.to_string(), redirect_uri),
+    ];
+    if let Some(s) = new_secret {
+        let enc = crate::settings::encrypt(&secret_key, s).map_err(|e| ApiError::Internal(format!("加密失败: {e}")))?;
+        items.push((crate::settings::K_GO_CLIENT_SECRET_ENC.to_string(), enc));
+    }
+    storage::set_settings(&state.db, &items).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let kv = storage::load_settings(&state.db, crate::settings::GITHUB_OAUTH_PREFIX).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut new_cfg = (**state.config()).clone();
+    crate::settings::apply_github_oauth_settings(&mut new_cfg, &kv, &secret_key);
+    let ready = new_cfg.github_oauth.ready();
+    state.config.store(Arc::new(new_cfg));
+    Ok(Json(json!({"ok": true, "ready": ready})))
+}
+
 #[derive(Deserialize)]
 pub struct TestEmailBody {
     pub smtp_host: String,
@@ -4586,6 +4665,9 @@ pub async fn create_payment_order(
     }
     let cfg = state.config.load().payment.clone();
     let p = crate::payment::provider(&cfg);
+    if !cfg.enabled || crate::payment::normalize_provider(&cfg.provider) == "none" {
+        return Err(ApiError::NotImplemented("支付渠道未启用".into()));
+    }
     let plan_id = body.plan_id.clone();
 
     // ---- 顺序很关键:先生成单号、先落库,最后才调渠道 ----

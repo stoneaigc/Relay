@@ -299,6 +299,8 @@ pub async fn init_schema(pool: &Db) -> anyhow::Result<()> {    let is_pg = backe
         }
         q!(stmt).execute(pool).await?;
     }
+    // 外部登录身份:同一 GitHub 数字 ID 只能绑定一个 Relay 用户,同一用户也只能绑定一个 GitHub 身份。
+    let _ = q!("CREATE TABLE IF NOT EXISTS user_identities (provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL, username TEXT, email TEXT, created_at TEXT NOT NULL, PRIMARY KEY (provider, external_id), UNIQUE (provider, user_id))").execute(pool).await;
     // 兼容旧库:补列(列已存在则忽略)。
     if is_pg {
         // Postgres 支持 IF NOT EXISTS,直接补。
@@ -420,6 +422,13 @@ pub async fn init_schema(pool: &Db) -> anyhow::Result<()> {    let is_pg = backe
         let _ = q!("ALTER TABLE user_plan_quota ADD COLUMN IF NOT EXISTS period_secs BIGINT NOT NULL DEFAULT 0")
             .execute(pool)
             .await;
+        // 免费套餐一次性领取闸门:NULL 允许重复(付费/后台手动发放),同一用户同一套餐只允许一个 non-NULL claim_key。
+        let _ = q!("ALTER TABLE user_plan_quota ADD COLUMN IF NOT EXISTS claim_key TEXT")
+            .execute(pool)
+            .await;
+        let _ = q!("CREATE UNIQUE INDEX IF NOT EXISTS idx_user_plan_quota_claim ON user_plan_quota(user_id, plan_id, claim_key)")
+            .execute(pool)
+            .await;
         // 用量日志:密钥归因 + 计费口径成本(USD)。
         let _ = q!("ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS key_id TEXT")
             .execute(pool)
@@ -484,6 +493,7 @@ pub async fn init_schema(pool: &Db) -> anyhow::Result<()> {    let is_pg = backe
         ensure_sqlite_column(pool, "user_plan_quota", "plan_quota", "INTEGER NOT NULL DEFAULT 0").await;
         ensure_sqlite_column(pool, "user_plan_quota", "next_reset_at", "INTEGER NOT NULL DEFAULT 0").await;
         ensure_sqlite_column(pool, "user_plan_quota", "period_secs", "INTEGER NOT NULL DEFAULT 0").await;
+        ensure_sqlite_column(pool, "user_plan_quota", "claim_key", "TEXT").await;
         let _ = q!("ALTER TABLE users ADD COLUMN bill_multiplier REAL NOT NULL DEFAULT 1.0")
             .execute(pool)
             .await;
@@ -614,12 +624,16 @@ pub async fn init_schema(pool: &Db) -> anyhow::Result<()> {    let is_pg = backe
                 created_at INTEGER NOT NULL,
                 plan_quota INTEGER NOT NULL DEFAULT 0,
                 next_reset_at INTEGER NOT NULL DEFAULT 0,
-                period_secs INTEGER NOT NULL DEFAULT 0
+                period_secs INTEGER NOT NULL DEFAULT 0,
+                claim_key TEXT
             )"
         )
         .execute(pool)
         .await;
         let _ = q!("CREATE INDEX IF NOT EXISTS idx_user_plan_quota_user ON user_plan_quota(user_id)")
+            .execute(pool)
+            .await;
+        let _ = q!("CREATE UNIQUE INDEX IF NOT EXISTS idx_user_plan_quota_claim ON user_plan_quota(user_id, plan_id, claim_key)")
             .execute(pool)
             .await;
         // 语义缓存徽标:usage_logs 按 request_id 关联 request_logs 取 final_kind,两侧补索引防大表全扫。
@@ -1832,6 +1846,24 @@ pub async fn find_user_by_email(pool: &Db, email: &str) -> anyhow::Result<Option
     }
 }
 
+/// 按外部 provider + 不可变 external_id 查已绑定用户。
+pub async fn get_user_identity(pool: &Db, provider: &str, external_id: &str) -> anyhow::Result<Option<Uuid>> {
+    let row = q!("SELECT user_id FROM user_identities WHERE provider = ? AND external_id = ?")
+        .bind(provider).bind(external_id).fetch_optional(pool).await?;
+    match row {
+        Some(r) => Ok(Some(Uuid::parse_str(r.get::<String, _>("user_id").as_str())?)),
+        None => Ok(None),
+    }
+}
+
+/// 绑定外部身份;false 表示冲突(该外部身份已绑定他人,或该 Relay 用户已绑定其他同类身份)。
+pub async fn bind_user_identity(pool: &Db, provider: &str, external_id: &str, user_id: Uuid, username: Option<&str>, email: Option<&str>) -> anyhow::Result<bool> {
+    let r = q!("INSERT INTO user_identities (provider, external_id, user_id, username, email, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, external_id) DO NOTHING")
+        .bind(provider).bind(external_id).bind(user_id.to_string()).bind(username).bind(email).bind(now_iso())
+        .execute(pool).await?;
+    Ok(r.rows_affected() == 1)
+}
+
 /// 按用户名查 (id, 密码哈希),供门户口令登录。
 pub async fn find_user_by_username(pool: &Db, username: &str) -> anyhow::Result<Option<(Uuid, Option<String>)>> {
     let row = q!("SELECT id, password_hash FROM users WHERE username = ?")
@@ -2179,6 +2211,17 @@ pub async fn set_user_group_plans(pool: &Db, user_group_id: i64, plan_ids: &[Str
     Ok(())
 }
 
+/// 某用户组显式绑定的可充值套餐 ID;空集合由调用方按兼容旧行为解释为不限制。
+pub async fn list_user_group_plan_ids(pool: &Db, group_id: i64) -> anyhow::Result<Vec<String>> {
+    Ok(q!("SELECT plan_id FROM user_group_plans WHERE group_id = ? ORDER BY plan_id")
+        .bind(group_id)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|r| r.get::<String, _>("plan_id"))
+        .collect())
+}
+
 /// 设置用户组默认套餐(注册/入组自动发放);None = 清除。
 pub async fn set_group_default_plan(pool: &Db, user_group_id: i64, plan_id: Option<&str>) -> anyhow::Result<()> {
     q!("UPDATE user_groups SET default_plan_id = ? WHERE id = ?")
@@ -2331,7 +2374,7 @@ pub fn reset_period_secs(period: &str) -> i64 {
 /// 周期重置套餐:桶上记 plan_quota/next_reset_at/period_secs,扣费路径惰性重置(见 state::deduct)。
 /// 升级分组:套餐配置了 upgrade_user_group_id 时,发放成功后把用户切到该用户组(返回 upgraded_group_id)。
 pub async fn grant_plan_quota(pool: &Db, user_id: Uuid, plan_id: &str, source: &str, enforce_limit: bool) -> anyhow::Result<serde_json::Value> {
-    let row = q!("SELECT name, token_quota, validity_days, enabled, reset_period, purchase_limit, upgrade_user_group_id FROM plans WHERE id = ?")
+    let row = q!("SELECT name, token_quota, validity_days, price_cents, enabled, reset_period, purchase_limit, upgrade_user_group_id FROM plans WHERE id = ?")
         .bind(plan_id)
         .fetch_optional(pool)
         .await?
@@ -2342,15 +2385,23 @@ pub async fn grant_plan_quota(pool: &Db, user_id: Uuid, plan_id: &str, source: &
     }
     // 购买上限:同一用户累计获取该套餐的桶数(含已过期)达到上限则拒绝。
     let purchase_limit: i64 = row.try_get("purchase_limit").unwrap_or(0);
-    if enforce_limit && purchase_limit > 0 {
+    let price_cents: i64 = row.try_get("price_cents").unwrap_or(0);
+    // 免费套餐只能领取一次。默认注册发放也占用同一个 claim_key,因此注册时已自动
+    // 发过免费套餐的用户不能再从门户重复领取。手动后台发放(recharge)不受此限。
+    let free_once = price_cents <= 0 && matches!(source, "free" | "grant");
+    let effective_limit = if free_once { 1 } else { purchase_limit };
+    if enforce_limit && effective_limit > 0 {
         let count = q!("SELECT COUNT(*) AS n FROM user_plan_quota WHERE user_id = ? AND plan_id = ?")
             .bind(user_id.to_string())
             .bind(plan_id)
             .fetch_one(pool)
             .await?
             .get::<i64, _>("n");
-        if count >= purchase_limit {
-            anyhow::bail!("已达到该套餐的购买上限({purchase_limit} 次)");
+        if count >= effective_limit {
+            if free_once {
+                anyhow::bail!("该免费套餐每位用户仅可领取一次");
+            }
+            anyhow::bail!("已达到该套餐的购买上限({effective_limit} 次)");
         }
     }
     let quota: i64 = row.get("token_quota");
@@ -2361,7 +2412,8 @@ pub async fn grant_plan_quota(pool: &Db, user_id: Uuid, plan_id: &str, source: &
     let bucket_id = uuid::Uuid::new_v4().to_string();
     let expires_at = now + days.max(1) * 86400;
     let next_reset_at = if period_secs > 0 { now + period_secs } else { 0 };
-    q!("INSERT INTO user_plan_quota (id, user_id, plan_id, remaining_tokens, expires_at, source, created_at, plan_quota, next_reset_at, period_secs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    let claim_key = if free_once { Some("free_once") } else { None };
+    let inserted = q!("INSERT INTO user_plan_quota (id, user_id, plan_id, remaining_tokens, expires_at, source, created_at, plan_quota, next_reset_at, period_secs, claim_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&bucket_id)
         .bind(user_id.to_string())
         .bind(plan_id)
@@ -2372,8 +2424,15 @@ pub async fn grant_plan_quota(pool: &Db, user_id: Uuid, plan_id: &str, source: &
         .bind(quota)
         .bind(next_reset_at)
         .bind(period_secs)
+        .bind(claim_key)
         .execute(pool)
-        .await?;
+        .await;
+    if let Err(e) = inserted {
+        if free_once {
+            anyhow::bail!("该免费套餐每位用户仅可领取一次");
+        }
+        return Err(e.into());
+    }
     // 升级分组:配置了目标用户组且与当前不同时切换(DB),内存侧由调用方同步。
     let upgrade_group: Option<i64> = row.try_get("upgrade_user_group_id").ok().flatten();
     let mut upgraded_group: Option<i64> = None;
@@ -2400,6 +2459,7 @@ pub async fn grant_plan_quota(pool: &Db, user_id: Uuid, plan_id: &str, source: &
         "plan_name": row.get::<String, _>("name"),
         "remaining_tokens": quota, "expires_at": expires_at, "source": source,
         "plan_quota": quota, "next_reset_at": next_reset_at, "period_secs": period_secs,
+        "free_once": free_once,
         "upgraded_group_id": upgraded_group,
     }))
 }
@@ -3067,31 +3127,6 @@ pub async fn seed_default_groups_if_empty(pool: &Db) -> anyhow::Result<()> {
     if c == 0 {
         create_user_group(pool, "default", None, None, None, None, None).await?;
         tracing::info!("seeded default user group");
-    }
-    // 标准套餐(开箱即用):1 亿 tokens / 30 天,绑定 default 用户组 → 注册即自动发放。
-    // 仅在套餐表为空时播种,不覆盖管理员已建套餐。
-    let pc: i64 = q!("SELECT COUNT(*) AS c FROM plans").fetch_one(pool).await?.get("c");
-    if pc == 0 {
-        let plan = create_plan(
-            pool,
-            "标准套餐",
-            100_000_000,
-            30,
-            0,
-            "注册即送:1 亿 tokens,有效期 30 天。额度用尽可升级付费套餐,到期自动降回本套餐。",
-            "none",
-            0,
-            None,
-            None,
-        )
-        .await?;
-        if let Some(gid) = default_user_group_id(pool).await? {
-            let pid = plan["id"].as_str().unwrap_or_default();
-            if !pid.is_empty() {
-                set_group_default_plan(pool, gid, Some(pid)).await?;
-                tracing::info!("seeded default plan (标准套餐 1亿 tokens / 30 天) 并绑定 default 用户组,注册即发放");
-            }
-        }
     }
     Ok(())
 }
@@ -5077,6 +5112,42 @@ mod tests {
         // 空/空白关键字等价于全量。
         let (_, total) = list_providers(&db, None, None, Some("  ")).await.unwrap();
         assert_eq!(total, 11);
+    }
+
+    #[tokio::test]
+    async fn free_plan_claim_is_one_time_even_when_purchase_limit_is_zero() {
+        let db = test_db().await;
+        let uid = admin_create_user(&db, "free_claim", "x", None, None, 0, None, "admin", None, None, None)
+            .await.unwrap();
+        let plan = create_plan(&db, "体验套餐", 100_000, 30, 0, "", "none", 0, None, None)
+            .await.unwrap();
+        let pid = plan["id"].as_str().unwrap();
+
+        // 注册默认发放同样占用一次性领取名额。
+        grant_plan_quota(&db, uid, pid, "grant", false).await.unwrap();
+        let second = grant_plan_quota(&db, uid, pid, "free", true).await;
+        assert!(second.unwrap_err().to_string().contains("仅可领取一次"));
+        assert_eq!(user_plan_purchase_count(&db, uid, pid).await.unwrap(), 1);
+
+        // 管理员手动发放(recharge)是授权操作,不占免费领取名额。
+        grant_plan_quota(&db, uid, pid, "recharge", false).await.unwrap();
+        assert_eq!(user_plan_purchase_count(&db, uid, pid).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_free_claims_create_only_one_bucket() {
+        let db = test_db().await;
+        let uid = admin_create_user(&db, "free_race", "x", None, None, 0, None, "admin", None, None, None)
+            .await.unwrap();
+        let plan = create_plan(&db, "并发体验", 50_000, 30, 0, "", "none", 0, None, None)
+            .await.unwrap();
+        let pid = plan["id"].as_str().unwrap().to_string();
+        let a = { let db = db.clone(); let pid = pid.clone(); tokio::spawn(async move { grant_plan_quota(&db, uid, &pid, "free", true).await }) };
+        let b = { let db = db.clone(); let pid = pid.clone(); tokio::spawn(async move { grant_plan_quota(&db, uid, &pid, "free", true).await }) };
+        let (ra, rb) = tokio::join!(a, b);
+        let ok = [ra.unwrap().is_ok(), rb.unwrap().is_ok()].into_iter().filter(|x| *x).count();
+        assert_eq!(ok, 1, "并发领取只能成功一次");
+        assert_eq!(user_plan_purchase_count(&db, uid, &pid).await.unwrap(), 1);
     }
 }
 

@@ -186,6 +186,17 @@
   #b:focus-visible, .submit:focus-visible { outline: none; box-shadow: 0 8px 20px rgba(99,102,241,.30), var(--focus-ring); }
   #b:disabled, .submit:disabled { opacity: .6; cursor: default; }
 
+  .oauth-login { margin-top: 14px; }
+  .oauth-or { display: flex; align-items: center; gap: 10px; color: #6b7280; font-size: 12px; margin: 4px 0 12px; }
+  .oauth-or::before, .oauth-or::after { content: ""; height: 1px; flex: 1; background: #e2e4ee; }
+  .github-login { display: flex; align-items: center; justify-content: center; gap: 9px; width: 100%; padding: 11px 12px; border: 1px solid #d7d9e8; border-radius: 11px; color: #1a1d27; background: #fff; font-size: 14px; font-weight: 600; text-decoration: none; transition: .18s ease; }
+  .github-login:hover { border-color: var(--accent); background: rgba(99,102,241,.06); transform: translateY(-1px); }
+  .github-login svg { width: 18px; height: 18px; fill: currentColor; }
+  @media (prefers-color-scheme: dark) {
+    .oauth-or { color: #9ca3af; } .oauth-or::before, .oauth-or::after { background: #2d3242; }
+    .github-login { color: #e8eaf2; background: #1b1f2c; border-color: #343a4d; }
+  }
+
   .err { color: #dc2626; font-size: 12.5px; min-height: 18px; margin-top: 10px; text-align: center; }
 
   /* ---------- 注册同意条款(复选框不占文本流,靠 padding 让出位置) ---------- */
@@ -322,6 +333,13 @@
       <button id="b" type="submit">登 录</button>
       <div class="err" id="e" role="alert" aria-live="polite"></div>
       <button type="button" class="link-btn" data-goto="reset">忘记密码?</button>
+      <div class="oauth-login" id="oauth-login" hidden>
+        <div class="oauth-or">或</div>
+        <a class="github-login" href="portal/api/auth/github/start">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          使用 GitHub 账号登录
+        </a>
+      </div>
     </form>
 
     <!-- 注册(邮箱验证码渠道,强制验证) -->
@@ -386,7 +404,7 @@ const $ = (id) => document.getElementById(id);
 // ---- 模式切换:登录 / 注册 / 重置 ----
 const MODES = {
   login:    { title: "欢迎回来", sub: "登录后按账号身份自动进入对应工作台" },
-  register: { title: "创建账号", sub: "邮箱注册,注册即送体验额度" },
+  register: { title: "创建账号", sub: "邮箱验证码注册,到账额度以运营方配置为准" },
   reset:    { title: "重置密码", sub: "通过邮箱验证码设置新密码" },
 };
 function showMode(m) {
@@ -398,6 +416,26 @@ function showMode(m) {
 }
 document.querySelectorAll(".tab[data-mode]").forEach((b) => b.addEventListener("click", () => showMode(b.dataset.mode)));
 document.querySelectorAll("[data-goto]").forEach((b) => b.addEventListener("click", () => showMode(b.dataset.goto)));
+// 安全默认:公开注册关闭时隐藏注册入口;即使手动调用接口,后端也会拒绝。
+const registerTab = document.querySelector('.tab[data-mode="register"]');
+if (registerTab) registerTab.style.display = "none";
+fetch("portal/api/config").then((r) => r.ok ? r.json() : null).then((cfg) => {
+  if (registerTab && cfg && cfg.registration_enabled === true) registerTab.style.display = "";
+  if (cfg && cfg.github_oauth_enabled === true) $("oauth-login").hidden = false;
+}).catch(() => {});
+
+// GitHub OAuth 回调只把一次性交换码放在 URL,立即换取门户 JWT 后清理地址栏。
+const oauthQuery = new URLSearchParams(location.search);
+const oauthError = oauthQuery.get("oauth_error");
+if (oauthError) { $("e").textContent = oauthError; history.replaceState(null, "", location.pathname); }
+const oauthCode = oauthQuery.get("oauth_code");
+if (oauthCode) {
+  history.replaceState(null, "", location.pathname);
+  fetch("portal/api/auth/github/exchange", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: oauthCode }) })
+    .then(async (r) => ({ ok: r.ok, d: await r.json().catch(() => ({})) }))
+    .then(({ ok, d }) => { if (!ok) throw new Error((d && d.error && d.error.message) || "GitHub 登录交换失败"); localStorage.removeItem("relay_admin_token"); localStorage.setItem("relay_portal_token", d.token); location.href = "portal/"; })
+    .catch((e) => { $("e").textContent = e.message || "GitHub 登录失败"; });
+}
 
 // ---- 登录:按角色把令牌写入对应应用的 localStorage 键,两套 API 鉴权零改动 ----
 $("f-login").addEventListener("submit", async (ev) => {
@@ -444,7 +482,7 @@ bindPeek("r-peek", "r-pass");
 bindPeek("s-peek", "s-pass");
 
 // ---- 发送验证码(邮箱/手机号共用):60s 倒计时;开发模式回显验证码 ----
-function bindSend(btnId, idInputId, errId, devId, url) {
+function bindSend(btnId, idInputId, errId, devId, url, purpose) {
   $(btnId).addEventListener("click", async () => {
     const btn = $(btnId), err = $(errId), dev = $(devId);
     err.textContent = ""; dev.hidden = true;
@@ -460,7 +498,7 @@ function bindSend(btnId, idInputId, errId, devId, url) {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(url.includes("phone") ? { phone: id } : { email: id }),
+        body: JSON.stringify(url.includes("phone") ? { phone: id } : { email: id, purpose }),
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((d && d.error && d.error.message) || "发送失败");
@@ -478,8 +516,8 @@ function bindSend(btnId, idInputId, errId, devId, url) {
     }
   });
 }
-bindSend("r-send", "r-email", "r-err", "r-dev", "portal/api/auth/email/send_code");
-bindSend("s-send", "s-email", "s-err", "s-dev", "portal/api/auth/email/send_code");
+bindSend("r-send", "r-email", "r-err", "r-dev", "portal/api/auth/email/send_code", "register");
+bindSend("s-send", "s-email", "s-err", "s-dev", "portal/api/auth/email/send_code", "reset");
 
 // ---- 注册(邮箱验证码):成功即带登录态进入门户 ----
 $("f-register").addEventListener("submit", async (ev) => {

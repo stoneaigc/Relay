@@ -2402,7 +2402,7 @@ function ModelsPanel() {
                         {m.input_price != null && m.output_price != null ? (
                           <span className="font-mono text-xs text-muted-foreground" title="每 1M tokens 输入/输出单价">${m.input_price.toFixed(2)} / ${m.output_price.toFixed(2)}</span>
                         ) : (
-                          <Badge variant="muted" className="border-amber-500/30 bg-amber-500/15 text-amber-600" title="未定价模型按内置默认价表计费,成本统计可能偏低;点击右侧 $ 按钮设置">未定价</Badge>
+                          <Badge variant="muted" className="border-amber-500/30 bg-amber-500/15 text-amber-600" title="未定价模型默认被拒绝转发;请点击右侧 $ 设置输入/输出单价。仅显式 allow_unpriced_models=true 时才允许零成本统计转发">未定价</Badge>
                         )}
                         {/* 对外映射:该上游模型被哪些「组/对外模型名」引用 */}
                         <span className="hidden items-center gap-1 xl:flex" title="对外模型映射:模型组/对外模型名">
@@ -4609,7 +4609,7 @@ function UsageChartsBody() {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-700">
           <span className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            {unpricedCount} 个模型未设价，成本统计偏低（未定价模型按内置默认价表或 $0 计）
+            {unpricedCount} 个模型未设价；安全默认会过滤这些未定价路由，避免调用被记成 $0。请先设置输入/输出单价。
           </span>
           <button className="shrink-0 text-xs font-medium underline-offset-2 hover:underline" onClick={() => navigate("/models")}>去定价 →</button>
         </div>
@@ -4943,11 +4943,22 @@ function SettingsPanel() {
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>(initialTab);
   // 门户设置
   const [portalRewards, setPortalRewards] = useState(false);
-  const [portalPhone, setPortalPhone] = useState(true);
+  const [portalRegistration, setPortalRegistration] = useState(false);
+  const [portalPhone, setPortalPhone] = useState(false);
   const [portalKeyApproval, setPortalKeyApproval] = useState(false);
   const [portalSaving, setPortalSaving] = useState(false);
   const [portalNote, setPortalNote] = useState("");
   const [portalErr, setPortalErr] = useState("");
+  // GitHub OAuth App 快捷登录
+  const [goEnabled, setGoEnabled] = useState(false);
+  const [goClientId, setGoClientId] = useState("");
+  const [goRedirect, setGoRedirect] = useState("");
+  const [goSecret, setGoSecret] = useState("");
+  const [goHasSecret, setGoHasSecret] = useState(false);
+  const [goReady, setGoReady] = useState(false);
+  const [goSaving, setGoSaving] = useState(false);
+  const [goNote, setGoNote] = useState("");
+  const [goErr, setGoErr] = useState("");
   // 管理员专属 Key
   const [admKeys, setAdmKeys] = useState<AdminApiKeyRow[]>([]);
   const [admKeyDlgOpen, setAdmKeyDlgOpen] = useState(false);
@@ -5058,11 +5069,18 @@ function SettingsPanel() {
     api.portalSettings()
       .then((r) => {
         setPortalRewards(r.rewards_enabled);
-        setPortalPhone(r.phone_register_enabled ?? true);
+        setPortalRegistration(r.registration_enabled ?? false);
+        setPortalPhone(r.phone_register_enabled ?? false);
         setPortalKeyApproval(r.key_approval_required ?? false);
         setPortalErr(""); markLoaded("portal", true);
       })
       .catch((e: any) => { setPortalErr(e?.message || "加载失败"); markLoaded("portal", false); });
+    api.githubOAuthSettings()
+      .then((r) => {
+        setGoEnabled(r.enabled); setGoClientId(r.client_id); setGoRedirect(r.redirect_uri);
+        setGoHasSecret(r.has_secret); setGoReady(r.ready); setGoSecret(""); setGoErr(""); markLoaded("githubOAuth", true);
+      })
+      .catch((e: any) => { setGoErr(e?.message || "加载失败"); markLoaded("githubOAuth", false); });
     api.adminKeys()
       .then((r) => { setAdmKeys(r.data); markLoaded("admKeys", true); })
       .catch(() => { markLoaded("admKeys", false); });
@@ -5259,11 +5277,24 @@ function SettingsPanel() {
     setPortalErr(""); setPortalNote("");
     setPortalSaving(true);
     try {
-      await api.savePortalSettings({ rewards_enabled: portalRewards, phone_register_enabled: portalPhone, key_approval_required: portalKeyApproval });
+      await api.savePortalSettings({ rewards_enabled: portalRewards, registration_enabled: portalRegistration, phone_register_enabled: portalPhone, key_approval_required: portalKeyApproval });
       setPortalNote("已保存,即时生效。");
     } catch (e: any) {
       setPortalErr(e.message);
     } finally { setPortalSaving(false); }
+  };
+
+  const saveGithubOAuth = async () => {
+    setGoErr(""); setGoNote(""); setGoSaving(true);
+    try {
+      const body: { enabled: boolean; client_id: string; client_secret?: string; redirect_uri: string } = {
+        enabled: goEnabled, client_id: goClientId.trim(), redirect_uri: goRedirect.trim(),
+      };
+      if (goSecret.trim()) body.client_secret = goSecret.trim();
+      const r = await api.saveGithubOAuthSettings(body);
+      setGoHasSecret(goHasSecret || !!goSecret.trim()); setGoReady(r.ready); setGoSecret("");
+      setGoNote(r.ready ? "已保存并即时生效，登录页已显示 GitHub 登录入口。" : "已保存；配置完整并启用后登录页才显示入口。");
+    } catch (e: any) { setGoErr(e.message || "保存失败"); } finally { setGoSaving(false); }
   };
 
   const loadAdminKeys = () => { api.adminKeys().then((r) => setAdmKeys(r.data)).catch(() => {}); };
@@ -5435,7 +5466,7 @@ function SettingsPanel() {
             <>
               <p className="text-xs text-muted-foreground">
                 注册验证码通过此 SMTP 发送。端口 465=SSL(隐式 TLS)、587/25=STARTTLS;授权码填「客户端授权码」而非登录密码。
-                {enabled ? "" : "未配置时注册走开发模式(验证码在接口响应 dev_code 返回并打日志)。"}
+                {enabled ? "" : "未配置时验证码无法下发；只有本地显式开启 server.dev_mode 才会回显 dev_code，正式模式不会泄露验证码。"}
               </p>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div><label className="mb-1 block text-xs text-muted-foreground">SMTP 主机</label>
@@ -5734,6 +5765,13 @@ function SettingsPanel() {
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-medium">开放公开注册</div>
+              <div className="text-xs text-muted-foreground">安全默认关闭。开启前必须先配置并测试 SMTP 邮箱服务；关闭后管理员仍可手动创建用户。</div>
+            </div>
+            <Switch checked={portalRegistration} onCheckedChange={(v) => { setPortalRegistration(v); if (!v) setPortalPhone(false); }} />
+          </div>
           <div className="flex items-center justify-between">
             <div>
               <div className="text-sm font-medium">启用奖励功能</div>
@@ -5741,12 +5779,12 @@ function SettingsPanel() {
             </div>
             <Switch checked={portalRewards} onCheckedChange={setPortalRewards} />
           </div>
-          <div className="flex items-center justify-between">
+          <div className={cn("flex items-center justify-between", !portalRegistration && "opacity-50")}>
             <div>
               <div className="text-sm font-medium">手机号注册</div>
-              <div className="text-xs text-muted-foreground">关闭后登录页隐藏手机号注册入口,接口一并拒绝。</div>
+              <div className="text-xs text-muted-foreground">安全默认关闭。开启公开注册并配置真实短信网关后才可使用；开发模式回显验证码不会在正式模式启用。</div>
             </div>
-            <Switch checked={portalPhone} onCheckedChange={setPortalPhone} />
+            <Switch checked={portalPhone} disabled={!portalRegistration} onCheckedChange={setPortalPhone} />
           </div>
           <div className="flex items-center justify-between">
             <div>
@@ -5766,21 +5804,56 @@ function SettingsPanel() {
       <Card className={tabCls("comm")}>
         <CardHeader>
           <div className="flex items-center justify-between gap-3">
+            <div>
+              <CardTitle className="text-base">GitHub 快捷登录</CardTitle>
+              <CardDescription className="mt-1">使用 GitHub OAuth App 为门户普通用户提供一键登录；永远不授予管理员权限。</CardDescription>
+            </div>
+            <Badge variant={goReady ? "success" : "muted"}>{goReady ? "已启用" : goEnabled ? "配置不完整" : "已关闭"}</Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center justify-between gap-4 rounded-lg border bg-muted/25 px-3 py-2.5">
+            <div>
+              <div className="text-sm font-medium">启用 GitHub 登录</div>
+              <div className="text-xs text-muted-foreground">关闭或凭据不完整时，登录页不会显示 GitHub 入口。</div>
+            </div>
+            <Switch checked={goEnabled} onCheckedChange={setGoEnabled} />
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div><label className="mb-1 block text-xs text-muted-foreground">Client ID</label>
+              <Input placeholder="GitHub OAuth App Client ID" value={goClientId} onChange={(e) => setGoClientId(e.target.value)} /></div>
+            <div><label className="mb-1 block text-xs text-muted-foreground">Client Secret {goHasSecret ? "(已设置，留空保持不变)" : ""}</label>
+              <Input type="password" autoComplete="new-password" placeholder={goHasSecret ? "留空保持不变" : "GitHub OAuth App Client Secret"} value={goSecret} onChange={(e) => setGoSecret(e.target.value)} /></div>
+          </div>
+          <div><label className="mb-1 block text-xs text-muted-foreground">Authorization callback URL（必须与 GitHub OAuth App 完全一致）</label>
+            <Input placeholder={`${window.location.origin}${SITE_PREFIX}/portal/api/auth/github/callback`} value={goRedirect} onChange={(e) => setGoRedirect(e.target.value)} /></div>
+          <p className="text-xs text-muted-foreground">GitHub 端 Homepage URL 填站点地址，Callback URL 填上方地址。首次登录仅接受 GitHub 已验证邮箱；Client Secret 加密入库且不会回显。</p>
+          <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+            <Button onClick={() => void saveGithubOAuth()} disabled={goSaving || !loaded.githubOAuth}>{goSaving ? "保存中…" : "保存 GitHub 配置"}</Button>
+            {goNote && <span className="text-xs text-success">{goNote}</span>}
+            {goErr && <span className="text-xs text-destructive">{goErr}</span>}
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card className={tabCls("comm")}>
+        <CardHeader>
+          <div className="flex items-center justify-between gap-3">
             <CardTitle className="text-base">短信网关</CardTitle>
-            <Badge variant={smsDev ? "muted" : "success"}>{smsDev ? "开发模式" : "已配置"}</Badge>
+            <Badge variant={smsDev ? "muted" : "success"}>{smsDev ? "未配置" : "已配置"}</Badge>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
           {smsDev && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600">
-              未配置短信网关,当前为开发模式:验证码将随注册响应回显。生产环境请配置网关。
+              未配置短信网关，手机号注册不可用。只有本地显式开启 server.dev_mode 才允许验证码回显。
             </div>
           )}
           <p className="text-xs text-muted-foreground">
             注册验证码通过此 HTTP 网关下发。请求体模板中的 {"{phone}"} 与 {"{code}"} 占位符会在发送时替换为实际手机号与验证码。
           </p>
           <div className="grid gap-3 sm:grid-cols-2">
-            <div className="sm:col-span-2"><label className="mb-1 block text-xs text-muted-foreground">网关地址(http/https URL,留空 = 开发模式)</label>
+            <div className="sm:col-span-2"><label className="mb-1 block text-xs text-muted-foreground">网关地址(http/https URL，留空 = 未配置)</label>
               <Input placeholder="https://sms.example.com/v1/send" value={smsUrl} onChange={(e) => setSmsUrl(e.target.value)} /></div>
             <div><label className="mb-1 block text-xs text-muted-foreground">请求方法</label>
               <select value={smsMethod} onChange={(e) => setSmsMethod(e.target.value)} className={sel}>

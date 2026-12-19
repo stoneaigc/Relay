@@ -455,6 +455,10 @@ export const api = {
     req("/admin/api/settings/email", { method: "POST", body: JSON.stringify(body) }),
   testEmail: (body: EmailSettingsBody & { test_to: string }): Promise<{ ok: boolean; error?: string }> =>
     req("/admin/api/settings/email/test", { method: "POST", body: JSON.stringify(body) }),
+  githubOAuthSettings: (): Promise<{ enabled: boolean; client_id: string; redirect_uri: string; has_secret: boolean; ready: boolean }> =>
+    req("/admin/api/settings/github-oauth"),
+  saveGithubOAuthSettings: (body: { enabled: boolean; client_id: string; client_secret?: string; redirect_uri: string }): Promise<{ ok: boolean; ready: boolean }> =>
+    req("/admin/api/settings/github-oauth", { method: "POST", body: JSON.stringify(body) }),
 
   fallbackSettings: (): Promise<FallbackSettingsResp> => req("/admin/api/settings/fallback"),
   saveFallbackSettings: (body: FallbackSettingsBody) =>
@@ -506,8 +510,8 @@ export const api = {
     req("/admin/api/settings/billing", { method: "POST", body: JSON.stringify(body) }),
 
   // ---- 门户设置 ----
-  portalSettings: (): Promise<{ rewards_enabled: boolean; phone_register_enabled: boolean; key_approval_required?: boolean }> => req("/admin/api/settings/portal"),
-  savePortalSettings: (body: { rewards_enabled: boolean; phone_register_enabled: boolean; key_approval_required: boolean }) =>
+  portalSettings: (): Promise<{ rewards_enabled: boolean; registration_enabled: boolean; phone_register_enabled: boolean; key_approval_required?: boolean }> => req("/admin/api/settings/portal"),
+  savePortalSettings: (body: { rewards_enabled: boolean; registration_enabled: boolean; phone_register_enabled: boolean; key_approval_required: boolean }) =>
     req("/admin/api/settings/portal", { method: "POST", body: JSON.stringify(body) }),
 
   // ---- 短信网关 ----

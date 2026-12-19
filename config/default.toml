@@ -3,6 +3,8 @@
 
 [server]
 bind = "0.0.0.0:9000"
+# 仅本地联调可设为 true:允许验证码回显并放宽生产检查。公网部署必须保持 false。
+dev_mode = false
 
 [database]
 # type: sqlite(默认) | postgres
@@ -41,13 +43,13 @@ session_ttl_secs = 604800
 username = "admin"
 password = "Relay@123"
 
-# 邮箱验证码 SMTP。smtp_host 为空=开发模式(验证码打日志并在响应里返回)。
+# 邮箱验证码 SMTP。smtp_host 为空时不可发码；仅 server.dev_mode=true 的本地环境才回显 dev_code。
 # 端口:465=隐式 TLS(SSL),587/25=STARTTLS,代码按端口自动选择。
 # password 填「客户端授权码」而非登录密码;from 留空则自动用 username。
 # 例(网易):RELAY_EMAIL__SMTP_HOST=smtp.163.com RELAY_EMAIL__SMTP_PORT=465 RELAY_EMAIL__USERNAME=xxx@163.com RELAY_EMAIL__PASSWORD=授权码
 # 例(QQ):  RELAY_EMAIL__SMTP_HOST=smtp.qq.com  RELAY_EMAIL__SMTP_PORT=465 RELAY_EMAIL__USERNAME=xxx@qq.com  RELAY_EMAIL__PASSWORD=授权码
 [email]
-# smtp_host 为空(默认)= 开发模式:验证码在日志打印并随响应返回,方便本地联调邮箱注册/重置密码。
+# smtp_host 为空(默认)= 未配置:正式模式拒绝发码；本地联调需显式设置 RELAY_SERVER__DEV_MODE=true。
 # 要开启真实邮件,填 SMTP 主机并把 username/password 换成你的邮箱授权码(可用环境变量 RELAY_EMAIL__* 覆盖)。
 smtp_host = ""
 smtp_port = 465
@@ -58,7 +60,42 @@ from = ""
 # 全局默认限额(用户未单独设置时生效)
 [defaults]
 concurrency_limit = 16
-signup_grant_tokens = 1_000_000   # 新用户赠送 100 万 token(生产可按商业策略调整:RELAY_DEFAULTS__SIGNUP_GRANT_TOKENS)
+# 未定价模型默认拒绝转发;确需接入内部/免费模型时显式设为 true(其 cost_usd 会记 0)。
+allow_unpriced_models = false
+# 安全默认:注册不自动送额度。运营者确认成本后再显式设置赠送量。
+signup_grant_tokens = 0
+
+# 按量充值:用户提交人民币金额(分),后端换算成主余额 tokens;主余额不过期。
+[topup]
+enabled = true
+tokens_per_yuan = 1_000_000       # ¥1 = 1,000,000 tokens(基础额度)
+min_cents = 500                   # 最低 ¥5
+max_cents = 1_000_000             # 单次最高 ¥10,000
+# 达到门槛后按最高命中档赠送:¥10 +2%, ¥20 +5%, ¥50 +8%, ¥100 +10%。
+[[topup.bonus_tiers]]
+min_cents = 1_000
+bonus_bps = 200
+[[topup.bonus_tiers]]
+min_cents = 2_000
+bonus_bps = 500
+[[topup.bonus_tiers]]
+min_cents = 5_000
+bonus_bps = 800
+[[topup.bonus_tiers]]
+min_cents = 10_000
+bonus_bps = 1_000
+
+# GitHub OAuth App 快捷登录(可选,默认关闭)。可由环境变量提供初始值,也可在管理后台页面化配置并加密入库:
+#   RELAY_GITHUB_OAUTH__ENABLED=true
+#   RELAY_GITHUB_OAUTH__CLIENT_ID=...
+#   RELAY_GITHUB_OAUTH__CLIENT_SECRET=...
+#   RELAY_GITHUB_OAUTH__REDIRECT_URI=https://你的域名/portal/api/auth/github/callback
+# 仅用于门户普通用户登录,不会授予管理员权限。
+[github_oauth]
+enabled = false
+client_id = ""
+client_secret = ""
+redirect_uri = ""
 
 # 请求链路日志存储后端。
 # store: sqlite(默认,写 request_logs 表)| elasticsearch(按日索引 <prefix>-YYYY.MM.DD 写入 ES)。

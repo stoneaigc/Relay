@@ -163,6 +163,31 @@ fn init_candidates(
         .collect()
 }
 
+/// 安全定价闸门:默认过滤掉无法确定输入/输出单价的候选。
+/// 一个对外模型只要还有已定价的路由就继续服务;全部未定价则拒绝,避免真实调用被记成 0 成本。
+fn filter_priced_candidates(
+    routing: &crate::routing::Routing,
+    candidates: Vec<crate::routing::Resolved>,
+    allow_unpriced: bool,
+) -> (Vec<crate::routing::Resolved>, usize) {
+    if allow_unpriced {
+        let n = candidates.len();
+        return (candidates, n);
+    }
+    let before = candidates.len();
+    let kept = candidates.into_iter().filter(|r| {
+        routing.models.values()
+            .find(|m| m.provider == r.provider && m.upstream_model == r.upstream_model)
+            .map(|m| {
+                let (i, o) = crate::pricing::resolve_prices(&m.upstream_model, m.input_price, m.output_price);
+                i.is_some() && o.is_some()
+            })
+            .unwrap_or(false)
+    }).collect::<Vec<_>>();
+    let kept_n = kept.len();
+    (kept, before.saturating_sub(kept_n))
+}
+
 /// 构造 X-Relay-* 透传头:命中供应商 + 请求 ID,便于客户端排障与命中验证。
 fn relay_headers(provider: &str, request_id: &str) -> [(&'static str, String); 2] {
     [("x-relay-upstream", sanitize_header_value(provider)), ("x-relay-request-id", request_id.to_string())]
@@ -506,6 +531,14 @@ pub async fn run_chat(
             return Err(e);
         }
     };
+    let (candidates, skipped_unpriced) = filter_priced_candidates(&routing, candidates, state.config().defaults.allow_unpriced_models);
+    if skipped_unpriced > 0 {
+        tracing::warn!("[billing] 模型 `{model}` 跳过 {skipped_unpriced} 条未定价候选;请在后台设置输入/输出单价");
+    }
+    if candidates.is_empty() {
+        fail_global!();
+        return Err(ApiError::BadRequest(format!("模型 `{model}` 尚未完成定价,暂不可用")));
+    }
     let cand_init = init_candidates(&candidates);
     // failover 策略:fallback 关闭只试首个候选;max_retries 限制尝试候选数(0=不限)。
     let attempt_cap = state.config.load().defaults.attempt_cap(candidates.len());
@@ -777,7 +810,7 @@ pub async fn run_chat(
                             resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return non_stream_response(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, kind, base_url, api_key, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
+                        return non_stream_response(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, kind, base_url, api_key, req_weight, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
                     }
                     Err(ApiError::Unavailable(e)) => {
                         let fail_cnt = state.breaker_unavailable(&ukey).await;
@@ -897,7 +930,7 @@ pub async fn run_chat(
                             resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return anthropic_nonstream_response(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, base_url, api_key, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
+                        return anthropic_nonstream_response(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, base_url, api_key, req_weight, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
                     }
                     Err(ApiError::Unavailable(e)) => {
                         let fail_cnt = state.breaker_unavailable(&ukey).await;
@@ -997,12 +1030,17 @@ async fn anthropic_nonstream_response(
     _slot: Option<OwnedSemaphorePermit>,
     base_url: &str,
     api_key: Option<&str>,
+    req_weight: u64,
     trace: RunTrace,
 ) -> Result<Response, ApiError> {
     let hdrs = relay_headers(&provider_name, &trace.request_id);
     let aresp: Value = resp.json().await.map_err(|e| ApiError::Upstream(e.to_string()))?;
-    let input = aresp.pointer("/usage/input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let output = aresp.pointer("/usage/output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let obs_input = aresp.pointer("/usage/input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let obs_output = aresp.pointer("/usage/output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let (input, output, estimated) = fill_missing_usage(obs_input, obs_output, req_weight, anthropic_output_weight(&aresp));
+    if estimated {
+        tracing::warn!("[billing] Anthropic 非流式上游未返回完整 usage,已按字符估算 request_id={} input={} output={}", trace.request_id, input, output);
+    }
     let charged = ((input as f64 + output as f64) * multiplier * user.bill_multiplier()).round() as i64;
     user.deduct(charged);
     user.record_tokens(input.saturating_add(output));
@@ -1275,6 +1313,7 @@ pub async fn run_messages(
     let req_start = std::time::Instant::now();
     // 请求体预览:跟随存储后端落库(SQLite/PG req_body 列 / ES 文档字段);body_preview_max_bytes=0 时不采集。
     let req_preview = reqlog::body_preview(&serde_json::to_vec(&req).unwrap_or_default(), state.config.load().logging.body_preview_max_bytes);
+    let req_weight = json_text_weight(&req);
     macro_rules! fail_global {
         () => {
             state
@@ -1326,6 +1365,14 @@ pub async fn run_messages(
         Ok(c) => c,
         Err(e) => { fail_global!(); return Err(e); }
     };
+    let (candidates, skipped_unpriced) = filter_priced_candidates(&routing, candidates, state.config().defaults.allow_unpriced_models);
+    if skipped_unpriced > 0 {
+        tracing::warn!("[billing] 模型 `{model}` 跳过 {skipped_unpriced} 条未定价候选;请在后台设置输入/输出单价");
+    }
+    if candidates.is_empty() {
+        fail_global!();
+        return Err(ApiError::BadRequest(format!("模型 `{model}` 尚未完成定价,暂不可用")));
+    }
     // 请求 ID 用完整 UUID(40 字符)。历史版本截取前 24 字符,恰好以第 4 段尾连字符结尾,
     // 前端看起来像"末尾多了个斜杠"——已修复,旧日志中的截断 ID 保持原样。
     let request_id = format!("req_{}", uuid::Uuid::new_v4());
@@ -1558,7 +1605,7 @@ pub async fn run_messages(
                             final_status, req_preview: req_preview.clone(), resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return Ok(cache_wrap(state.clone(), anthropic_passthrough_stream(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, base_url.to_string(), api_key.map(|s| s.to_string()), trace), cache_key, stream, embed_meta));
+                        return Ok(cache_wrap(state.clone(), anthropic_passthrough_stream(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, base_url.to_string(), api_key.map(|s| s.to_string()), req_weight, trace), cache_key, stream, embed_meta));
                     }
                     Ok(resp) => {
                         state.breaker_success(&ukey).await;
@@ -1585,7 +1632,7 @@ pub async fn run_messages(
                             final_status, req_preview: req_preview.clone(), resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return anthropic_passthrough_nonstream(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, base_url, api_key, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
+                        return anthropic_passthrough_nonstream(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, base_url, api_key, req_weight, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
                     }
                     Err(ApiError::Unavailable(e)) => {
                         let fail_cnt = state.breaker_unavailable(&ukey).await;
@@ -1662,7 +1709,7 @@ pub async fn run_messages(
                             final_status, req_preview: req_preview.clone(), resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return Ok(cache_wrap(state.clone(), messages_openai_stream(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, kind, base_url.to_string(), api_key.map(|s| s.to_string()), trace), cache_key, stream, embed_meta));
+                        return Ok(cache_wrap(state.clone(), messages_openai_stream(state.clone(), resp, guard, group_slots, slot, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, kind, base_url.to_string(), api_key.map(|s| s.to_string()), req_weight, trace), cache_key, stream, embed_meta));
                     }
                     Ok(resp) => {
                         state.breaker_success(&ukey).await;
@@ -1689,7 +1736,7 @@ pub async fn run_messages(
                             final_status, req_preview: req_preview.clone(), resp_preview: None,
                             latency_ms: run_start.elapsed().as_millis() as u32,
                         };
-                        return messages_openai_nonstream(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, kind, base_url, api_key, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
+                        return messages_openai_nonstream(&state, resp, model.clone(), provider_name.clone(), upstream_model.clone(), multiplier, user.clone(), key_id, slot, kind, base_url, api_key, req_weight, trace).await.map(|r| cache_wrap(state.clone(), r, cache_key, stream, embed_meta));
                     }
                     Err(ApiError::Unavailable(e)) => {
                         let fail_cnt = state.breaker_unavailable(&ukey).await;
@@ -1803,12 +1850,17 @@ async fn anthropic_passthrough_nonstream(
     _slot: Option<OwnedSemaphorePermit>,
     base_url: &str,
     api_key: Option<&str>,
+    req_weight: u64,
     trace: RunTrace,
 ) -> Result<Response, ApiError> {
     let hdrs = relay_headers(&provider_name, &trace.request_id);
     let mut payload: Value = resp.json().await.map_err(|e| ApiError::Upstream(e.to_string()))?;
-    let input = payload.pointer("/usage/input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let output = payload.pointer("/usage/output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let obs_input = payload.pointer("/usage/input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let obs_output = payload.pointer("/usage/output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let (input, output, estimated) = fill_missing_usage(obs_input, obs_output, req_weight, anthropic_output_weight(&payload));
+    if estimated {
+        tracing::warn!("[billing] Anthropic 透传非流式上游未返回完整 usage,已按字符估算 request_id={} input={} output={}", trace.request_id, input, output);
+    }
     payload["model"] = json!(model);
     let mut trace = trace;
     trace.resp_preview = resp_preview_of(state, &payload);
@@ -1827,6 +1879,7 @@ fn anthropic_passthrough_stream(
     key_id: Option<uuid::Uuid>,
     base_url: String,
     api_key: Option<String>,
+    req_weight: u64,
     trace: RunTrace,
 ) -> Response {
     let hdrs = relay_headers(&provider_name, &trace.request_id);
@@ -1879,6 +1932,11 @@ fn anthropic_passthrough_stream(
         }
         drop(upstream);
         trace.resp_preview = preview.finish();
+        // 上游省略 usage 时按请求正文和已下发文本估算,避免整段流量记 0。
+        let (input, output, estimated) = fill_missing_usage(input, output, req_weight, rw.out_weight());
+        if estimated {
+            tracing::warn!("[billing] Anthropic 透传流未返回完整 usage,已按字符估算 request_id={} input={} output={}", trace.request_id, input, output);
+        }
         // 部分产出的 token 照实入账;失败流按失败收口(不虚记成功)并让熔断感知。
         let charged = ((input as f64 + output as f64) * multiplier * user.bill_multiplier()).round() as i64;
         user.deduct(charged);
@@ -1933,12 +1991,17 @@ async fn messages_openai_nonstream(
     kind: ProviderKind,
     base_url: &str,
     api_key: Option<&str>,
+    req_weight: u64,
     trace: RunTrace,
 ) -> Result<Response, ApiError> {
     let hdrs = relay_headers(&provider_name, &trace.request_id);
     let oai: Value = resp.json().await.map_err(|e| ApiError::Upstream(e.to_string()))?;
-    let input = oai.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let output = oai.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let obs_input = oai.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let obs_output = oai.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let (input, output, estimated) = fill_missing_usage(obs_input, obs_output, req_weight, openai_output_weight(&oai));
+    if estimated {
+        tracing::warn!("[billing] OpenAI→Anthropic 非流式上游未返回完整 usage,已按字符估算 request_id={} input={} output={}", trace.request_id, input, output);
+    }
     let payload = crate::translate::openai_to_anthropic_response(&oai, &model);
     let mut trace = trace;
     trace.resp_preview = resp_preview_of(state, &payload);
@@ -1963,6 +2026,7 @@ fn messages_openai_stream(
     kind: ProviderKind,
     base_url: String,
     api_key: Option<String>,
+    req_weight: u64,
     trace: RunTrace,
 ) -> Response {
     let hdrs = relay_headers(&provider_name, &trace.request_id);
@@ -1985,6 +2049,7 @@ fn messages_openai_stream(
         let mut tool_map: std::collections::HashMap<u64, i64> = std::collections::HashMap::new();
         let msg_id = format!("msg_{}", &uuid::Uuid::new_v4().to_string()[..12]);
         let mut client_gone = false;
+        let mut out_weight = 0u64;
         let mut preview = StreamPreview::new(&state);
 
         // 下发一个 Anthropic SSE 事件;客户端已断开时置位标志(外层循环检查后退出)。
@@ -2024,6 +2089,7 @@ fn messages_openai_stream(
                 // vLLM reasoning / DeepSeek reasoning_content → Anthropic thinking_delta
                 if let Some(text) = delta.and_then(|d| d.get("reasoning").or_else(|| d.get("reasoning_content"))).and_then(|c| c.as_str()) {
                     if !text.is_empty() {
+                        out_weight += text_weight(text);
                         if !matches!(cur, Some((_, Blk::Think))) {
                             if let Some((idx, _)) = cur { send!(a_event("content_block_stop", json!({"type":"content_block_stop","index":idx}))); }
                             send!(a_event("content_block_start", json!({"type":"content_block_start","index":next_index,"content_block":{"type":"thinking","thinking":""}})));
@@ -2035,6 +2101,7 @@ fn messages_openai_stream(
                 }
                 if let Some(text) = delta.and_then(|d| d.get("content")).and_then(|c| c.as_str()) {
                     if !text.is_empty() {
+                        out_weight += text_weight(text);
                         if !matches!(cur, Some((_, Blk::Text))) {
                             if let Some((idx, _)) = cur { send!(a_event("content_block_stop", json!({"type":"content_block_stop","index":idx}))); }
                             send!(a_event("content_block_start", json!({"type":"content_block_start","index":next_index,"content_block":{"type":"text","text":""}})));
@@ -2057,6 +2124,7 @@ fn messages_openai_stream(
                         }
                         if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
                             if !args.is_empty() {
+                                out_weight += text_weight(args);
                                 let bidx = *tool_map.get(&oi).unwrap();
                                 send!(a_event("content_block_delta", json!({"type":"content_block_delta","index":bidx,"delta":{"type":"input_json_delta","partial_json":args}})));
                             }
@@ -2076,6 +2144,10 @@ fn messages_openai_stream(
             send!(a_event("message_stop", json!({"type":"message_stop"})));
         }
         trace.resp_preview = preview.finish();
+        let (input, output, estimated) = fill_missing_usage(input, output, req_weight, out_weight);
+        if estimated {
+            tracing::warn!("[billing] OpenAI→Anthropic 流未返回完整 usage,已按字符估算 request_id={} input={} output={}", trace.request_id, input, output);
+        }
         anth_charge(&state, &user, key_id, input, output, multiplier, model, provider_name, upstream_model, kind, &base_url, api_key.as_deref(), Some(trace.request_id.clone()), client_gone, trace).await;
     });
     // 外层生成器只做 rx → Stream 的桥接,drop 无副作用。
@@ -2426,6 +2498,7 @@ async fn non_stream_response(
     kind: ProviderKind,
     base_url: &str,
     api_key: Option<&str>,
+    req_weight: u64,
     trace: RunTrace,
 ) -> Result<Response, ApiError> {
     let hdrs = relay_headers(&provider_name, &trace.request_id);
@@ -2434,14 +2507,18 @@ async fn non_stream_response(
         .await
         .map_err(|e| ApiError::Upstream(e.to_string()))?;
 
-    let input = payload
+    let obs_input = payload
         .pointer("/usage/prompt_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
-    let output = payload
+    let obs_output = payload
         .pointer("/usage/completion_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
+    let (input, output, estimated) = fill_missing_usage(obs_input, obs_output, req_weight, openai_output_weight(&payload));
+    if estimated {
+        tracing::warn!("[billing] OpenAI 非流式上游未返回完整 usage,已按字符估算 request_id={} input={} output={}", trace.request_id, input, output);
+    }
 
     let charged =
         ((input as f64 + output as f64) * multiplier * user.bill_multiplier()).round() as i64;
@@ -2545,6 +2622,39 @@ fn json_text_weight(v: &Value) -> u64 {
         Value::Object(o) => o.values().map(json_text_weight).sum(),
         _ => 0,
     }
+}
+
+/// OpenAI Chat 非流式响应中真正由模型生成的文本/推理/工具参数权重。
+/// 不把 role、id、finish_reason 等协议元数据算作用户输出。
+fn openai_output_weight(payload: &Value) -> u64 {
+    let Some(choices) = payload.get("choices").and_then(|v| v.as_array()) else { return 0 };
+    choices.iter().map(|choice| {
+        let Some(msg) = choice.get("message") else { return 0 };
+        let mut w = 0u64;
+        for key in ["content", "reasoning_content", "reasoning"] {
+            if let Some(v) = msg.get(key) {
+                w += match v {
+                    Value::String(s) => text_weight(s),
+                    other => json_text_weight(other),
+                };
+            }
+        }
+        if let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+            for call in calls {
+                for key in ["name", "arguments"] {
+                    if let Some(s) = call.pointer(&format!("/function/{key}")).and_then(|v| v.as_str()) {
+                        w += text_weight(s);
+                    }
+                }
+            }
+        }
+        w
+    }).sum()
+}
+
+/// Anthropic 非流式 content[] 的文本/思考/工具参数权重。
+fn anthropic_output_weight(payload: &Value) -> u64 {
+    payload.get("content").map(json_text_weight).unwrap_or(0)
 }
 
 /// 补全缺失的 usage,返回 `(input, output, 是否经过估算)`。
@@ -2945,6 +3055,22 @@ mod tests {
         assert_eq!(fill_missing_usage(0, 0, 0, 0), (0, 0, false));
         // 只有 output 缺:只补 output,已报的 input 原样保留
         assert_eq!(fill_missing_usage(120, 0, 500, 8), (120, 2, true));
+    }
+
+    #[test]
+    fn openai_nonstream_output_weight_excludes_protocol_metadata() {
+        let p = serde_json::json!({"choices": [{"finish_reason":"stop","message":{"role":"assistant","content":"你好","reasoning_content":"思考"}}]});
+        // 只统计 content + reasoning_content(4 个汉字 = 4 tokens),不含 role / finish_reason。
+        assert_eq!(weight_to_tokens(openai_output_weight(&p)), 4);
+        let empty = serde_json::json!({"choices": [{"message":{"role":"assistant","content":""}}]});
+        assert_eq!(openai_output_weight(&empty), 0);
+    }
+
+    #[test]
+    fn anthropic_nonstream_output_weight_counts_content_blocks() {
+        let p = serde_json::json!({"content":[{"type":"text","text":"hello"},{"type":"thinking","thinking":"思考"}]});
+        assert!(weight_to_tokens(anthropic_output_weight(&p)) >= 7);
+        assert_eq!(anthropic_output_weight(&serde_json::json!({"content":[]})), 0);
     }
 
     #[test]

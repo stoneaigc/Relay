@@ -40,6 +40,80 @@ pub struct Config {
     /// 支付对接([payment] 段,预留扩展点)。未启用时支付端点返回 501 语义错误。
     #[serde(default)]
     pub payment: PaymentConfig,
+    /// 按量充值配置:人民币金额 → 主余额 tokens,支持阶梯赠送。
+    #[serde(default)]
+    pub topup: TopupConfig,
+    /// GitHub OAuth App 快捷登录(仅门户普通用户,默认关闭)。
+    #[serde(default)]
+    pub github_oauth: GithubOAuthConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GithubOAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    /// 必须与 GitHub OAuth App 登记的回调 URL 完全一致。
+    #[serde(default)]
+    pub redirect_uri: String,
+}
+
+impl GithubOAuthConfig {
+    pub fn ready(&self) -> bool {
+        self.enabled && !self.client_id.trim().is_empty() && !self.client_secret.trim().is_empty() && !self.redirect_uri.trim().is_empty()
+    }
+}
+
+/// 按量充值的一档赠送比例。达到 `min_cents` 后采用该档,取满足条件的最高档。
+#[derive(Debug, Clone, Deserialize)]
+pub struct TopupBonusTier {
+    pub min_cents: i64,
+    /// 赠送比例,单位基点:200 = 2%。
+    pub bonus_bps: u32,
+}
+
+/// 按量充值配置。金额只由后端换算,客户端提交的 tokens 永远不被信任。
+#[derive(Debug, Clone, Deserialize)]
+pub struct TopupConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 每 1 元人民币对应的基础 tokens 数。
+    #[serde(default = "default_topup_tokens_per_yuan")]
+    pub tokens_per_yuan: i64,
+    #[serde(default = "default_topup_min_cents")]
+    pub min_cents: i64,
+    #[serde(default = "default_topup_max_cents")]
+    pub max_cents: i64,
+    #[serde(default = "default_topup_bonus_tiers")]
+    pub bonus_tiers: Vec<TopupBonusTier>,
+}
+
+fn default_true() -> bool { true }
+fn default_topup_tokens_per_yuan() -> i64 { 1_000_000 }
+fn default_topup_min_cents() -> i64 { 500 }
+fn default_topup_max_cents() -> i64 { 1_000_000 }
+fn default_topup_bonus_tiers() -> Vec<TopupBonusTier> {
+    vec![
+        TopupBonusTier { min_cents: 1_000, bonus_bps: 200 },
+        TopupBonusTier { min_cents: 2_000, bonus_bps: 500 },
+        TopupBonusTier { min_cents: 5_000, bonus_bps: 800 },
+        TopupBonusTier { min_cents: 10_000, bonus_bps: 1_000 },
+    ]
+}
+
+impl Default for TopupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tokens_per_yuan: default_topup_tokens_per_yuan(),
+            min_cents: default_topup_min_cents(),
+            max_cents: default_topup_max_cents(),
+            bonus_tiers: default_topup_bonus_tiers(),
+        }
+    }
 }
 
 /// 支付宝沙箱网关地址。默认走沙箱:凭据误配时不至于产生真实扣款。
@@ -887,6 +961,9 @@ fn default_admin_pass() -> String {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     pub bind: String,
+    /// 显式开发模式:允许验证码回显、跳过生产凭据检查。默认关闭,公网部署不得开启。
+    #[serde(default)]
+    pub dev_mode: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -959,6 +1036,9 @@ pub struct Defaults {
     /// 半开探活在飞超时(秒):超过视为探活丢失,允许放新探活(默认 30)。
     #[serde(default = "default_breaker_window")]
     pub breaker_probe_window_secs: u64,
+    /// 允许未定价模型转发。安全默认 false:无法确定输入/输出单价时拒绝请求,避免成本统计记 0。
+    #[serde(default)]
+    pub allow_unpriced_models: bool,
 }
 
 impl Defaults {
@@ -1002,6 +1082,7 @@ impl Default for Defaults {
             breaker_fail_threshold: default_breaker_fails(),
             breaker_open_window_secs: default_breaker_window(),
             breaker_probe_window_secs: default_breaker_window(),
+            allow_unpriced_models: false,
         }
     }
 }
@@ -1025,7 +1106,7 @@ fn default_concurrency() -> u32 {
     16
 }
 fn default_grant() -> i64 {
-    1_000_000
+    0
 }
 
 /// 上游供应商的协议类型。
@@ -1225,5 +1306,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cfg.watcha_api_base(), default_watcha_api_base());
+    }
+
+    #[test]
+    fn safe_defaults_block_unpriced_models_and_free_grants() {
+        let d = Defaults::default();
+        assert!(!d.allow_unpriced_models);
+        assert_eq!(d.signup_grant_tokens, 0);
+        let t = TopupConfig::default();
+        assert!(t.enabled);
+        assert_eq!(t.min_cents, 500);
+        assert_eq!(t.tokens_per_yuan, 1_000_000);
     }
 }

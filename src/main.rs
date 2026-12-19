@@ -7,6 +7,7 @@ mod email;
 mod embedding;
 mod error;
 mod guard;
+mod github_oauth;
 mod handlers;
 mod jwt;
 mod payment;
@@ -21,6 +22,7 @@ mod settings;
 mod sms;
 mod state;
 mod storage;
+mod topup;
 mod translate;
 mod unified;
 
@@ -253,6 +255,16 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     {
+        let kv = storage::load_settings(&db, settings::GITHUB_OAUTH_PREFIX)
+            .await
+            .map_err(|e| anyhow::anyhow!("load settings: {e}"))?;
+        if !kv.is_empty() {
+            let secret = cfg.auth.jwt_secret.clone();
+            settings::apply_github_oauth_settings(&mut cfg, &kv, &secret);
+            tracing::info!("loaded {} github oauth settings from DB", kv.len());
+        }
+    }
+    {
         let kv = storage::load_settings(&db, settings::FALLBACK_PREFIX)
             .await
             .map_err(|e| anyhow::anyhow!("load settings: {e}"))?;
@@ -434,6 +446,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/auth/email/send_code", post(portal::send_email_code))
         .route("/auth/phone/send_code", post(portal::send_phone_code))
         .route("/auth/register", post(portal::register))
+        .route("/auth/github/start", get(portal::github_oauth_start))
+        .route("/auth/github/callback", get(portal::github_oauth_callback))
+        .route("/auth/github/exchange", post(portal::github_oauth_exchange))
         .route("/auth/reset_password", post(portal::reset_password))
         .route("/auth/change_password", post(portal::change_password))
         .route("/me", get(portal::me))
@@ -442,6 +457,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/summary", get(portal::summary))
         .route("/quota", get(portal::quota))
         .route("/plans", get(portal::portal_plans))
+        .route("/topup", get(portal::topup_options))
+        .route("/topup/quote", get(portal::topup_quote))
         .route(
             "/payments/orders",
             post(portal::create_payment_order).get(portal::list_my_payment_orders),
@@ -539,6 +556,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/groups/:id/export", get(admin::group_export))
         .route("/settings/email", get(admin::get_email_settings).post(admin::save_email_settings))
         .route("/settings/email/test", post(admin::test_email_settings))
+        .route("/settings/github-oauth", get(admin::get_github_oauth_settings).post(admin::save_github_oauth_settings))
         .route("/settings/fallback", get(admin::get_fallback_settings).post(admin::save_fallback_settings))
         .route("/settings/breaker", get(admin::get_breaker_settings).post(admin::save_breaker_settings))
         // ---- 语义缓存 ----

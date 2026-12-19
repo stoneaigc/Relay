@@ -234,3 +234,15 @@ CREATE TABLE IF NOT EXISTS admin_keys (
   last_used_at  TEXT,
   created_at    TEXT NOT NULL
 );
+
+-- 外部 OAuth 身份:provider + 不可变 external_id 唯一绑定门户用户。
+CREATE TABLE IF NOT EXISTS user_identities (
+  provider      TEXT NOT NULL,
+  external_id   TEXT NOT NULL,
+  user_id       TEXT NOT NULL,
+  username      TEXT,
+  email         TEXT,
+  created_at    TEXT NOT NULL,
+  PRIMARY KEY (provider, external_id),
+  UNIQUE (provider, user_id)
+);

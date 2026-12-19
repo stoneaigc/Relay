@@ -1,20 +1,20 @@
 # AGENTS.md — Relay 项目约定
 
 > 本文件供 DeepSeek Harness 及其他支持 `AGENTS.md` 的编码 Agent 自动加载（DSH 会读取从仓库根目录到工作目录的 `AGENTS.md` / `CLAUDE.md` 链）。
-> 它合并了此前在其他 Agent 平台沉淀的项目长期约定，并已对照 2026-12-16 的 v0.8.0 代码逐条核对。
+> 它合并了此前在其他 Agent 平台沉淀的项目长期约定，已对照 2026-12-19 的 v0.9.0 代码逐条核对。
 > 更细的当前状态与待办见 `docs/progress.md`；逐轮历史记录见 `.workbuddy/memory/*.md`（本地记忆，已 gitignore）。
 
 ## 1. 项目概览
 
 - **Relay**：自托管 LLM API 网关，单进程 Rust 二进制（axum 0.7 + sqlx + reqwest，Cargo 包名 `relay`）。
-- 数据面：OpenAI 与 Anthropic 双协议入口（`/v1/chat/completions`、`/v1/messages`、`/v1/embeddings`、`/v1/responses`、`/v1/models`），支持流式/非流式、协议互转、多候选路由、failover/熔断、语义缓存（L1 精确 + L2 相似度）、token 计费与限额、请求链路日志、管理审计。
+- 数据面：OpenAI 兼容入口（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`、`/v1/models`）与 Anthropic Messages（`/v1/messages`），支持流式/非流式、协议互转、多候选路由、failover/熔断、语义缓存（L1 精确 + L2 相似度）、token 计费与限额、请求链路日志、管理审计。语音/音频、搜索与 rerank 当前只做标签展示和连通性探测，不转发。
 - 管控面：用户门户（`/portal/`）、运营后台（`/admin/`）、统一登录（`/login`）、`/terms`、`/privacy`、`/healthz`、`/metrics`。
 - 目录：`src/`（后端，`payment/` 为支付模块）、`migrations/`（SQLite 与 PostgreSQL 两套 DDL）、`frontend/admin/`、`frontend/portal/`（React + Vite + TS）、`config/default.toml`、`deploy/`、`docs/`、`tests/`、`scripts/`。
 - 默认形态：All-in-One + SQLite（仓库根 `relay.db`）；PostgreSQL 主库、Redis 缓存、Elasticsearch 链路日志是可选项，但**公开支持的路径必须保持可用**。
 
 ## 2. 构建、测试与验证
 
-- 后端全量：`cargo test --locked` —— 当前 316 项全部通过（lib 55 + bin 245 + integration 16，2026-12-16 实测）。
+- 后端全量：`cargo test --locked` —— 当前 331 项全部通过（lib 56 + bin 259 + integration 16，2026-12-19 实测）。
   本 crate 是 binary 优先：`src/lib.rs` 只暴露 `config` / `error` / `pricing` / `routing`，所以 `cargo test --lib` 只覆盖这四块；其余单测在 `--bin relay`。
 - 若本机 `relay.exe` 正在运行，`cargo test` 会因无法重新链接 `target/debug/relay.exe`（拒绝访问）而失败；用独立的 `CARGO_TARGET_DIR` 验证，或先停掉服务。不要为了跑测试去动用户正在运行的实例。
 - 前端：`cd frontend/admin && npm run build`、`cd frontend/portal && npm run build`（`tsc -b && vite build`）。
@@ -31,7 +31,11 @@
 - 默认管理员 `admin / Relay@123`（`config/default.toml`；README / FAQ / 部署清单同口径）；生产必须用 `RELAY_ADMIN__PASSWORD` 覆盖默认口令，JWT 密钥同理。
 - 供应商密钥、API Key 明文列、SMTP/短信/embedding 凭据都由 `auth.jwt_secret` 经 HKDF-SHA256 派生 AES-256-GCM 密钥加密。**JWT 密钥定稿后不可更换**，否则这些密文全部无法解密、会话全部失效。
 - 限流（RPM/TPM）、日/月预算、余额、并发槽、熔断器均在进程内存中（单实例定位）；不要在文档或代码中假设多实例共享。
-- 计费口径：`token × 路由倍率 × 用户倍率`；语义缓存命中按折扣计费；上游缺失 usage 时，流式按字符估算（CJK 1 token/字、其余 4 字符/token，日志标注 `estimated`），非流式缺失 usage 仍是缺口（见 `docs/progress.md`）。
+- 计费口径：`token × 路由倍率 × 用户倍率`；语义缓存命中按折扣计费；上游缺失 usage 时，所有流式 / 非流式路径按字符估算（CJK 1 token/字、其余 4 字符/token，并记录估算告警）。
+- 安全默认：`[server].dev_mode=false`，公开注册与手机号注册默认关闭；未配置 SMTP/短信网关时禁止发码，只有显式 `dev_mode=true` 才允许开发验证码回显。新安装注册赠送为 0，不自动播种/绑定免费套餐；免费套餐按用户一次性领取，由数据库唯一 `claim_key` 约束。
+- 按量充值：`[topup]` 配置人民币→主余额 tokens、最小/最大金额和阶梯赠送；客户端只能提交 `amount_cents`，到账 tokens 由后端计算，主余额不过期并作为套餐桶耗尽后的扣费余额。
+- 定价与套餐边界：`defaults.allow_unpriced_models=false` 时未定价候选在调用前被过滤，全部未定价则拒绝；用户组显式绑定 `user_group_plans` 时，门户套餐列表和自助下单/免费领取都必须命中绑定集合。
+- GitHub 快捷登录：`[github_oauth]` / `RELAY_GITHUB_OAUTH__*` 可提供初始值，后台「设置 → 通信与门户 → GitHub 快捷登录」可页面化配置并热更新；Client Secret 加密入 DB、不回显。OAuth App 只签发门户普通用户令牌，永不授予管理员。外部身份按 GitHub 数字 ID 存 `user_identities(provider, external_id)`，使用 verified 邮箱创建/绑定；state 绑定 HttpOnly Cookie，回调只发一次性交换码。
 - 路由/供应商/模型配置以数据库为准，进程内 `ArcSwap` 热替换；改配置后要重新加载，不要只改内存或只改库。
 
 ## 4. 前端约定（用户明确，勿回退）
@@ -55,14 +59,14 @@
 
 - 部署：服务器与域名在境外，因此**不办 ICP 备案**（备案按服务器属地判定，境外节点无需也无法备案）。
 - 定位：**个人学习网站**（对标 New API），对外口径以 README「项目说明」为准；面向境内公众开放注册/收费则属经营性服务，需自行评估备案与许可。`/terms`、`/privacy` 已编译期内置为独立页（模板，不构成法律意见，部署者需替换联系方式与保留天数）；注册流程需勾选同意条款。
-- 支付默认关闭：`config/default.toml` 中 `[payment].provider = "none"`；三通道代码共存于 `src/payment/`：`alipay` 直连（须 ICP 备案）、`opcpay` 碳基圈/一人付、`watcha` 爱猹收。切换只改 `[payment].provider`；凭据一律走 `RELAY_PAYMENT__*` 环境变量或仓库外的 key 文件（`.gitignore` 已屏蔽 `*.pem` / `*.key` / `.env`）。
+- 支付默认关闭：`config/default.toml` 中 `[payment].enabled = false`、`provider = "none"`；三通道代码共存于 `src/payment/`：`alipay` 直连（须 ICP 备案）、`opcpay` 碳基圈/一人付、`watcha` 爱猹收。启用时需配置 `enabled = true`、选择 `provider` 并补齐凭据；凭据一律走 `RELAY_PAYMENT__*` 环境变量或仓库外的 key 文件（`.gitignore` 已屏蔽 `*.pem` / `*.key` / `.env`）。
 - `opcpay` 已按官方契约完成「可开通但不启用」预留，上线清单见 `docs/opcpay-go-live.md`。硬约束：回调与页面返回地址必须与控制台登记域名同域 + 公网 HTTPS + 仅 443、无查询参数/片段；无沙箱、回调不回传金额（发货以本地订单金额为准）、退款/对账未开放。
 - 商业模式与合规分析见 `docs/small-scale-strategy.md`。未获用户明确同意，不改变商业/合规/收款渠道定位。
 
 ## 7. 文档与版本维护
 
 - 每次改动合入 `main` 后更新 `docs/progress.md`（当前阶段、已完成及证据、待办；只记当前状态与验收证据，不记流水账）。
-- 发布版本一致性：`Cargo.toml` 的 `version`、`Cargo.lock` 根包、`CHANGELOG.md`、git tag（`release.yml` 有 tag == Cargo.toml version 门禁，并已内置发布前 `cargo test --locked` job）、README 能力描述同步更新。当前 `Cargo.toml` / `CHANGELOG.md` 最新为 0.8.0（2026-12-16）；发布新版本时先 bump 版本与 CHANGELOG 再打新 tag，不要复用已有 tag。
+- 发布版本一致性：`Cargo.toml` 的 `version`、`Cargo.lock` 根包、`CHANGELOG.md`、git tag（`release.yml` 有 tag == Cargo.toml version 门禁，并已内置发布前 `cargo test --locked` job）、README 能力描述同步更新。当前 `Cargo.toml` / `CHANGELOG.md` 最新为 0.9.0（2026-12-19）；发布新版本时先 bump 版本与 CHANGELOG 再打新 tag，不要复用已有 tag。
 - 测试基线以 `docs/progress.md` 为准；改测试数量时同步更新其中「验证基线」。
 
 ## 8. 旧平台记忆（仅作历史参考）

@@ -13,9 +13,9 @@ Relay ≥ v0.2.1 对「剥前缀 / 不剥前缀」两种代理写法均兼容；
 以下 `location` 块放入你的 `server { listen 8443 ssl; ... }` 内（同款文件在仓库 `deploy/nginx/relay.example.conf`）：
 
 ```nginx
-# ---- ① 入口兜底:裸 /relay 与 /relay/ 统一落到管理后台 --------------------
-location = /relay  { return 301 /relay/admin/; }
-location = /relay/ { return 301 /relay/admin/; }
+# ---- ① 入口兜底:裸 /relay 与 /relay/ 统一落到统一登录页 --------------------
+location = /relay  { return 302 /relay/login; }
+location = /relay/ { return 302 /relay/login; }
 
 # ---- ② 主代理:/relay/ 下所有请求转发网关 ---------------------------------
 location /relay/ {
@@ -57,8 +57,8 @@ location /relay/ {
     }
 }
 
-# ---- ③ 站点根路径兜底(可选):访问 https://host:8443/ 也进管理后台 --------
-# location / { return 301 /relay/admin/; }
+# ---- ③ 站点根路径兜底(可选):访问 https://host:8443/ 也进统一登录页 --------
+# location / { return 302 /relay/login; }
 ```
 
 生效：`nginx -t && nginx -s reload`。
@@ -81,12 +81,12 @@ location /relay/ {
 | `proxy_read/send_timeout 600s` | 默认 60s,推理模型长思考、长流式会被中途掐断(504) |
 | `client_max_body_size 50m` | 默认 1m,多模态图片 base64 请求体直接 413 |
 | 入口页 `no-cache` | 浏览器沿用缓存的旧 `index.html`,发版后页面"看着没升级"(实测坑) |
-| ③ 根路径兜底 | 整站只跑 Relay 时,访问根地址也能进后台 |
+| ③ 根路径兜底 | 整站只跑 Relay 时,访问根地址也能进统一登录页 |
 
 ## 常见问题
 
 **Q：访问 `/relay/admin`（无尾斜杠）报 `/relay/assets/...` 404？**
-A：Relay < v0.2.1 的已知问题——剥前缀代理下入口无重定向，相对资源错位。升级到 v0.2.1 即可（会自动 301 到 `/relay/admin/`）。
+A：Relay < v0.2.1 的已知问题——剥前缀代理下入口无重定向，相对资源错位。升级到 v0.2.1 即可（无尾斜杠的 `/admin` / `/portal` 入口会自动 301 补齐）。
 
 **Q：流式对话没有逐字输出？**
 A：检查是否漏了 `proxy_buffering off`；另外若中间还有 CDN，需在 CDN 侧同样关闭响应缓冲。

@@ -7,7 +7,7 @@ import {
   Gauge, Zap, Timer, CalendarDays, KeySquare, Eye, EyeOff, ShieldCheck, Sparkles, Square, Trash2, ShoppingCart, Search,
   PanelLeftClose, PanelLeftOpen, ChevronRight,
 } from "lucide-react";
-import { api, getToken, clearToken, healthz, SITE_PREFIX, KeyInfo, ModelCard, ModelPerformance, UsageSummary, QuotaInfo, PlanCard, MyOrder, chatStream, ChatMsg, RewardInfo, RewardClaim, RewardTask, EvidenceType, makeCostFormatter } from "./api";
+import { api, getToken, clearToken, healthz, SITE_PREFIX, KeyInfo, ModelCard, ModelPerformance, UsageSummary, QuotaInfo, PlanCard, MyOrder, TopupOptions, TopupQuote, chatStream, ChatMsg, RewardInfo, RewardClaim, RewardTask, EvidenceType, makeCostFormatter } from "./api";
 import { copyText } from "./clipboard";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -635,6 +635,10 @@ function RechargePanel({ summary, quota, onChanged }: {
   const [plans, setPlans] = useState<PlanCard[]>([]);
   const [orders, setOrders] = useState<MyOrder[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  const [topup, setTopup] = useState<TopupOptions | null>(null);
+  const [topupQuote, setTopupQuote] = useState<TopupQuote | null>(null);
+  const [topupCustom, setTopupCustom] = useState("");
+  const [topupBusy, setTopupBusy] = useState(false);
   const [flash, setFlash] = useState<{ kind: "ok" | "warn" | "err"; text: string; payUrl?: string } | null>(null);
   const [ordersLoaded, setOrdersLoaded] = useState(false);
 
@@ -646,10 +650,27 @@ function RechargePanel({ summary, quota, onChanged }: {
 
   useEffect(() => {
     api.plans().then((r) => setPlans(r.data ?? [])).catch(() => { /* 静默 */ });
+    api.topupOptions().then((r) => {
+      setTopup(r);
+      const preferred = r.presets.find((q) => q.amount_cents === 1_000) ?? r.presets[0];
+      if (preferred) setTopupQuote(preferred);
+    }).catch(() => { /* 规则未加载时仍可查看套餐 */ });
     void loadOrders();
   }, []);
 
-  const planName = (id: string | null) => plans.find((p) => p.id === id)?.name ?? (id || "—");
+  // 自定义金额防抖取后端权威报价;tokens 永远由后端按配置换算。
+  useEffect(() => {
+    if (!topupCustom.trim()) return;
+    const cents = Math.round(Number(topupCustom) * 100);
+    if (!Number.isSafeInteger(cents) || cents <= 0) { setTopupQuote(null); return; }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      api.topupQuote(cents).then((q) => { if (!cancelled) setTopupQuote(q); }).catch(() => { if (!cancelled) setTopupQuote(null); });
+    }, 250);
+    return () => { cancelled = true; window.clearTimeout(t); };
+  }, [topupCustom]);
+
+  const planName = (id: string | null) => id ? (plans.find((p) => p.id === id)?.name ?? id) : "按量充值";
   const pad = (n: number) => String(n).padStart(2, "0");
   const fmtTime = (ts: number) => {
     const d = new Date(ts * 1000);
@@ -691,21 +712,39 @@ function RechargePanel({ summary, quota, onChanged }: {
     } finally { setBusy(null); }
   };
 
+  const buyTopup = async () => {
+    if (!topupQuote) return;
+    setTopupBusy(true); setFlash(null);
+    try {
+      const order = await api.createTopupOrder(topupQuote.amount_cents);
+      setFlash({
+        kind: "ok",
+        text: `已生成按量充值订单 ${order.order_id ?? ""}${order.pay_url ? ",请在新窗口完成支付" : ",请完成支付"}`,
+        payUrl: order.pay_url ?? undefined,
+      });
+      if (order.pay_url) window.open(order.pay_url, "_blank", "noopener");
+      void loadOrders();
+    } catch (e: any) {
+      if (e?.status === 501) setFlash({ kind: "warn", text: "在线支付尚未开通。请联系管理员为账户充值按量余额。" });
+      else setFlash({ kind: "err", text: e?.message ?? "按量充值下单失败,请稍后重试" });
+    } finally { setTopupBusy(false); }
+  };
+
   return (
     <div className="space-y-5">
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
         <Card>
-          <CardHeader className="pb-2"><CardTitle className="text-base">可用余额</CardTitle></CardHeader>
+          <CardHeader className="pb-2"><CardTitle className="text-base">按量余额（不过期）</CardTitle></CardHeader>
           <CardContent>
             <div className="mono text-3xl font-bold tracking-tight">
-              {summary ? summary.balance.toLocaleString() : "…"}
+              {quota ? quota.balance.toLocaleString() : "…"}
               <span className="ml-1 text-sm font-medium text-muted-foreground">tokens</span>
             </div>
             <p className="mt-2 text-xs text-muted-foreground">
-              {summary ? `累计获得 ${summary.granted.toLocaleString()} · 已消耗 ${summary.used.toLocaleString()}`
+              {summary ? `可用总额（含套餐）${summary.balance.toLocaleString()} · 累计已消耗 ${summary.used.toLocaleString()}`
                 : "正在加载…"}
             </p>
-            {summary && summary.balance < 0 && (
+            {quota && quota.balance < 0 && (
               <p className="mt-2 text-xs text-destructive">已欠费,调用会被拒绝。</p>
             )}
           </CardContent>
@@ -731,6 +770,78 @@ function RechargePanel({ summary, quota, onChanged }: {
           </CardContent>
         </Card>
       </div>
+
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-base">按量充值</CardTitle>
+              <p className="mt-1 text-xs text-muted-foreground">充值进入主余额，按每次 API 实际消耗的 tokens 扣费；主余额不过期，充值金额越高赠送比例越高。</p>
+            </div>
+            {topup && <Badge variant="muted">¥1 = {compactTokens(topup.tokens_per_yuan)} tokens</Badge>}
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {!topup ? (
+            <p className="text-sm text-muted-foreground">正在读取按量充值规则…</p>
+          ) : !topup.enabled ? (
+            <p className="text-sm text-muted-foreground">按量充值当前未开放。</p>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+                {topup.presets.map((q) => {
+                  const selected = !topupCustom && topupQuote?.amount_cents === q.amount_cents;
+                  return (
+                    <button key={q.amount_cents} type="button" onClick={() => { setTopupCustom(""); setTopupQuote(q); }}
+                      className={cn("relative rounded-xl border bg-card p-3 text-left transition-colors hover:border-primary/50",
+                        selected && "border-primary bg-primary/5 ring-2 ring-primary/15")}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-base font-semibold">¥{(q.amount_cents / 100).toFixed(q.amount_cents % 100 ? 2 : 0)}</span>
+                        {q.bonus_bps > 0 && <Badge variant="success">+{(q.bonus_bps / 100).toFixed(q.bonus_bps % 100 ? 1 : 0)}%</Badge>}
+                      </div>
+                      <div className="mono mt-1 text-xs text-muted-foreground">到账 {compactTokens(q.total_tokens)} tokens</div>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="grid gap-3 rounded-xl border bg-muted/25 p-3 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)_auto] md:items-center">
+                <div>
+                  <label htmlFor="topup-custom" className="mb-1 block text-xs font-medium text-muted-foreground">自定义金额（元）</label>
+                  <Input id="topup-custom" type="number" inputMode="decimal" min={topup.min_cents / 100} max={topup.max_cents / 100}
+                    step="1" placeholder={`${topup.min_cents / 100}–${topup.max_cents / 100}`} value={topupCustom}
+                    onChange={(e) => { setTopupCustom(e.target.value); setTopupQuote(null); }} />
+                </div>
+                <div className="min-w-0 text-sm">
+                  {topupQuote ? (
+                    <>
+                      <div className="font-semibold text-foreground">预计到账 <span className="mono">{topupQuote.total_tokens.toLocaleString()}</span> tokens</div>
+                      <div className="mt-0.5 text-xs text-muted-foreground">基础 {topupQuote.base_tokens.toLocaleString()}
+                        {topupQuote.bonus_tokens > 0 ? ` + 赠送 ${topupQuote.bonus_tokens.toLocaleString()}（+${(topupQuote.bonus_bps / 100).toFixed(topupQuote.bonus_bps % 100 ? 1 : 0)}%）` : "，满 ¥10 起有阶梯赠送"}</div>
+                    </>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">请输入 ¥{(topup.min_cents / 100).toFixed(0)}–¥{(topup.max_cents / 100).toLocaleString()} 之间的金额，系统会自动计算到账额度。</span>
+                  )}
+                </div>
+                <Button onClick={() => void buyTopup()} disabled={topupBusy || !topupQuote}>
+                  {topupBusy ? "处理中…" : topupQuote ? `立即充值 ¥${(topupQuote.amount_cents / 100).toFixed(topupQuote.amount_cents % 100 ? 2 : 0)}` : "输入金额"}
+                </Button>
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      {flash && (
+        <div className={cn("rounded-lg border px-3 py-2 text-xs",
+          flash.kind === "ok" ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-700"
+            : flash.kind === "warn" ? "border-amber-500/30 bg-amber-500/5 text-amber-700"
+              : "border-destructive/30 bg-destructive/5 text-destructive")}>
+          {flash.text}
+          {flash.payUrl && (
+            <a href={flash.payUrl} target="_blank" rel="noopener noreferrer" className="ml-2 font-semibold underline">打开支付页</a>
+          )}
+        </div>
+      )}
 
       <Card>
         <CardHeader>
@@ -766,24 +877,13 @@ function RechargePanel({ summary, quota, onChanged }: {
                   )}
                   <button
                     onClick={() => void buy(p)}
-                    disabled={busy === p.id}
+                    disabled={busy === p.id || !!p.limit_reached}
                     className="mt-3 inline-flex h-9 items-center justify-center rounded-lg bg-primary px-3 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60"
                   >
-                    {busy === p.id ? "处理中…" : p.price_cents === 0 ? "免费领取" : "立即购买"}
+                    {busy === p.id ? "处理中…" : p.limit_reached ? (p.price_cents === 0 ? "已领取" : "已达购买上限") : p.price_cents === 0 ? "免费领取" : "立即购买"}
                   </button>
                 </div>
               ))}
-            </div>
-          )}
-          {flash && (
-            <div className={cn("rounded-lg border px-3 py-2 text-xs",
-              flash.kind === "ok" ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-700"
-                : flash.kind === "warn" ? "border-amber-500/30 bg-amber-500/5 text-amber-700"
-                  : "border-destructive/30 bg-destructive/5 text-destructive")}>
-              {flash.text}
-              {flash.payUrl && (
-                <a href={flash.payUrl} target="_blank" rel="noopener noreferrer" className="ml-2 font-semibold underline">打开支付页</a>
-              )}
             </div>
           )}
         </CardContent>
@@ -809,7 +909,7 @@ function RechargePanel({ summary, quota, onChanged }: {
                 <TableHeader>
                   <TableRow>
                     <TableHead>订单号</TableHead>
-                    <TableHead>套餐</TableHead>
+                    <TableHead>类型</TableHead>
                     <TableHead>金额</TableHead>
                     <TableHead>状态</TableHead>
                     <TableHead>下单时间</TableHead>
@@ -819,7 +919,7 @@ function RechargePanel({ summary, quota, onChanged }: {
                   {orders.map((o) => (
                     <TableRow key={o.order_id}>
                       <TableCell className="mono text-xs">{o.order_id}</TableCell>
-                      <TableCell className="text-sm">{planName(o.plan_id)}</TableCell>
+                      <TableCell className="text-sm">{planName(o.plan_id)}{!o.plan_id && <span className="mono ml-1 text-xs text-muted-foreground">+{o.tokens.toLocaleString()} tokens</span>}</TableCell>
                       <TableCell className="text-sm">¥{(o.amount_cents / 100).toFixed(2)}</TableCell>
                       <TableCell className={cn("text-sm", STATUS[o.status]?.cls ?? "text-muted-foreground")}>
                         {STATUS[o.status]?.label ?? o.status}

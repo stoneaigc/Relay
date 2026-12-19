@@ -2,8 +2,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{ConnectInfo, State},
-    http::HeaderMap,
+    extract::{ConnectInfo, Query, State},
+    http::{header, HeaderMap, HeaderValue},
+    response::{IntoResponse, Redirect, Response},
     Json,
 };
 use serde::Deserialize;
@@ -36,6 +37,144 @@ fn now_secs() -> i64 {
 #[derive(Deserialize)]
 pub struct SendCode {
     pub email: String,
+    /// register(默认)= 注册发码,受公开注册开关控制;reset = 找回密码。
+    #[serde(default)]
+    pub purpose: Option<String>,
+}
+
+async fn registration_enabled(state: &AppState) -> Result<bool, ApiError> {
+    let kv = storage::load_settings(&state.db, crate::settings::PORTAL_PREFIX)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(kv.get(crate::settings::K_PORTAL_REGISTRATION_ENABLED).map(|v| v == "true").unwrap_or(false))
+}
+
+fn oauth_login_redirect(token_code: Option<&str>, error: Option<&str>) -> Response {
+    let mut q = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(c) = token_code { q.append_pair("oauth_code", c); }
+    if let Some(e) = error { q.append_pair("oauth_error", e); }
+    Redirect::temporary(&format!("../../../../login?{}", q.finish())).into_response()
+}
+
+/// GET /portal/auth/github/start —— 生成一次性 state 并跳转 GitHub OAuth App。
+pub async fn github_oauth_start(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let cfg = state.config().github_oauth.clone();
+    if !cfg.ready() { return Err(ApiError::NotImplemented("GitHub 快捷登录尚未配置".into())); }
+    let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    state.cache.set_ex(&format!("github_oauth_state:{nonce}"), "1", 600).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let url = crate::github_oauth::authorize_url(&cfg, &nonce).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut resp = Redirect::temporary(&url).into_response();
+    let secure = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https")).unwrap_or(false);
+    let cookie = format!("relay_oauth_state={nonce}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600{}", if secure { "; Secure" } else { "" });
+    if let Ok(v) = HeaderValue::from_str(&cookie) { resp.headers_mut().insert(header::SET_COOKIE, v); }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+pub struct GitHubCallbackQuery { pub code: Option<String>, pub state: Option<String>, pub error: Option<String>, pub error_description: Option<String> }
+
+/// GET /portal/auth/github/callback —— 校验 state/cookie,换取 GitHub 身份并签发一次性门户交换码。
+pub async fn github_oauth_callback(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<GitHubCallbackQuery>) -> Response {
+    let fail = |msg: &str| oauth_login_redirect(None, Some(msg));
+    let cfg = state.config().github_oauth.clone();
+    if !cfg.ready() { return fail("GitHub 快捷登录尚未配置"); }
+    let Some(nonce) = q.state.as_deref().filter(|s| !s.is_empty()) else { return fail("GitHub 授权缺少 state"); };
+    let cookie_ok = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(|h| h.split(';').any(|p| p.trim() == format!("relay_oauth_state={nonce}"))).unwrap_or(false);
+    if !cookie_ok { return fail("GitHub 登录会话校验失败,请重新点击登录"); }
+    let key = format!("github_oauth_state:{nonce}");
+    let stored = state.cache.get(&key).await.ok().flatten();
+    let _ = state.cache.del(&key).await;
+    if stored.is_none() { return fail("GitHub 授权已过期或已使用,请重新登录"); }
+    if let Some(e) = q.error.as_deref() { return fail(q.error_description.as_deref().unwrap_or(e)); }
+    let Some(code) = q.code.as_deref().filter(|s| !s.is_empty()) else { return fail("GitHub 未返回授权码"); };
+    let token = match crate::github_oauth::exchange_code(&state.http, &cfg, code).await { Ok(v) => v, Err(e) => return fail(&e.to_string()) };
+    let (gh_id, gh_login) = match crate::github_oauth::fetch_user(&state.http, &token).await { Ok(v) => v, Err(e) => return fail(&e.to_string()) };
+    let external_id = gh_id.to_string();
+    let uid = match storage::get_user_identity(&state.db, "github", &external_id).await {
+        Ok(Some(uid)) => uid,
+        Ok(None) => {
+            match registration_enabled(&state).await {
+                Ok(true) => {},
+                Ok(false) => return fail("公开注册当前未开放,已有 GitHub 绑定账号仍可直接登录"),
+                Err(e) => return fail(&e.to_string()),
+            }
+            let email = match crate::github_oauth::fetch_verified_email(&state.http, &token).await { Ok(v) => v, Err(e) => return fail(&e.to_string()) };
+            let uid = match storage::find_user_by_email(&state.db, &email).await {
+                Ok(Some(existing)) => existing,
+                Ok(None) => match create_github_portal_user(&state, &external_id, &gh_login, &email).await { Ok(id) => id, Err(e) => return fail(&e.to_string()) },
+                Err(e) => return fail(&e.to_string()),
+            };
+            match storage::bind_user_identity(&state.db, "github", &external_id, uid, Some(&gh_login), Some(&email)).await {
+                Ok(true) => uid,
+                Ok(false) => match storage::get_user_identity(&state.db, "github", &external_id).await {
+                    Ok(Some(bound)) if bound == uid => uid,
+                    _ => return fail("该 GitHub 账号已绑定其他用户,或当前账号已绑定其他 GitHub 身份"),
+                },
+                Err(e) => return fail(&e.to_string()),
+            }
+        }
+        Err(e) => return fail(&e.to_string()),
+    };
+    let active = state.user(&uid).map(|u| u.is_active()).unwrap_or(false);
+    if !active { return fail("账号已停用"); }
+    let cfg_main = state.config();
+    let jwt_token = match jwt::issue(&cfg_main.auth.jwt_secret, &uid.to_string(), "portal", cfg_main.auth.session_ttl_secs) {
+        Ok(v) => v, Err(e) => return fail(&e.to_string()),
+    };
+    let exchange = Uuid::new_v4().simple().to_string();
+    if let Err(e) = state.cache.set_ex(&format!("github_exchange:{exchange}"), &jwt_token, 120).await { return fail(&e.to_string()); }
+    let mut resp = oauth_login_redirect(Some(&exchange), None);
+    if let Ok(v) = HeaderValue::from_str("relay_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0") { resp.headers_mut().append(header::SET_COOKIE, v); }
+    resp
+}
+
+async fn create_github_portal_user(state: &AppState, external_id: &str, login: &str, email: &str) -> anyhow::Result<Uuid> {
+    let default_ug = storage::default_user_group_id(&state.db).await?;
+    let (grant, limit, rpm, tpm) = {
+        let cfg = state.config();
+        (cfg.defaults.signup_grant_tokens, cfg.defaults.concurrency_limit, cfg.defaults.rpm_limit, cfg.defaults.tpm_limit)
+    };
+    let default_group = match default_ug { Some(gid) => storage::get_user_group(&state.db, gid).await?, None => None };
+    let effective_cl = default_group.as_ref().and_then(|g| g.max_concurrency).unwrap_or(limit as i64).max(0) as u32;
+    let effective_cl = if effective_cl == 0 { u32::MAX } else { effective_cl };
+    let effective_rpm = default_group.as_ref().and_then(|g| g.rpm_limit).unwrap_or(rpm as i64).max(0) as u32;
+    let effective_tpm = default_group.as_ref().and_then(|g| g.tpm_limit).unwrap_or(tpm as i64).max(0) as u32;
+    let active_group = storage::active_group_id(&state.db).await?;
+    let random_pw = format!("github!{}!{}", Uuid::new_v4(), Uuid::new_v4());
+    let pwhash = storage::hash_password(&random_pw);
+    let username = format!("gh_{external_id}");
+    let id = storage::admin_create_user(&state.db, &username, &pwhash, Some(email), None, grant, active_group, "github", default_ug, None, Some(login)).await?;
+    let us = Arc::new(UserState::new(id, login, grant, 0, effective_cl, 0, 1.0, active_group.unwrap_or(0), default_ug.unwrap_or(0)));
+    us.set_limits(effective_rpm, effective_tpm);
+    us.set_budgets(default_group.as_ref().and_then(|g| g.budget_daily).unwrap_or(0).max(0), default_group.as_ref().and_then(|g| g.budget_monthly).unwrap_or(0).max(0));
+    if let Some(plan_id) = default_group.as_ref().and_then(|g| g.default_plan_id.clone()) {
+        if let Ok(bucket) = storage::grant_plan_quota(&state.db, id, &plan_id, "grant", false).await {
+            us.buckets().push(crate::state::PlanBucket { id: bucket["id"].as_str().unwrap_or_default().to_string(), plan_id, plan_name: bucket["plan_name"].as_str().unwrap_or_default().to_string(), remaining_tokens: bucket["remaining_tokens"].as_i64().unwrap_or(0), expires_at: bucket["expires_at"].as_i64().unwrap_or(0), plan_quota: bucket["plan_quota"].as_i64().unwrap_or(0), next_reset_at: bucket["next_reset_at"].as_i64().unwrap_or(0), period_secs: bucket["period_secs"].as_i64().unwrap_or(0), dirty: false });
+        }
+    }
+    state.users.insert(id, us);
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+pub struct GitHubExchangeBody { pub code: String }
+
+/// POST /portal/auth/github/exchange —— 用一次性交换码取回门户 JWT,避免 JWT 出现在回调 URL。
+pub async fn github_oauth_exchange(State(state): State<Arc<AppState>>, Json(body): Json<GitHubExchangeBody>) -> Result<Json<Value>, ApiError> {
+    let code = body.code.trim();
+    if code.is_empty() { return Err(ApiError::BadRequest("缺少 GitHub 交换码".into())); }
+    let key = format!("github_exchange:{code}");
+    let token = state.cache.get(&key).await.map_err(|e| ApiError::Internal(e.to_string()))?.ok_or(ApiError::Unauthorized)?;
+    let _ = state.cache.del(&key).await;
+    Ok(Json(json!({"token": token, "role": "user"})))
+}
+
+/// 当前用户组显式绑定的可购套餐范围。返回 None 表示未绑定/旧组空绑定,兼容地不限制。
+async fn allowed_plan_ids(state: &AppState, uid: Uuid) -> Result<Option<std::collections::HashSet<String>>, ApiError> {
+    let user = storage::get_user(&state.db, uid).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let Some(gid) = user.and_then(|u| u.user_group_id) else { return Ok(None) };
+    let ids = storage::list_user_group_plan_ids(&state.db, gid).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    if ids.is_empty() { Ok(None) } else { Ok(Some(ids.into_iter().collect())) }
 }
 
 /// POST /portal/auth/email/send_code —— 发送注册验证码到邮箱。
@@ -47,6 +186,9 @@ pub async fn send_email_code(
     let email = body.email.trim().to_lowercase();
     if !email.contains('@') || email.len() < 3 {
         return Err(ApiError::BadRequest("邮箱格式不正确".into()));
+    }
+    if body.purpose.as_deref() != Some("reset") && !registration_enabled(&state).await? {
+        return Err(ApiError::BadRequest("公开注册当前未开放".into()));
     }
     // 防轰炸:IP 与邮箱双标识,每次发码均计数(发码消耗资源,成功也不清零)。
     let ip_key = format!("code:{}", addr.ip());
@@ -86,10 +228,12 @@ pub async fn send_email_code(
             .await
             .map_err(|e| ApiError::Internal(format!("邮件发送失败: {e}")))?;
         Ok(Json(json!({ "sent": true })))
-    } else {
+    } else if state.config().server.dev_mode {
         // 未配置 SMTP:开发模式,把验证码打到日志(并在响应里返回,方便联调)。
         tracing::warn!("[DEV] 邮箱验证码 {email}: {code}");
         Ok(Json(json!({ "sent": false, "dev_code": code })))
+    } else {
+        Err(ApiError::BadRequest("邮箱验证码服务未配置,请联系管理员".into()))
     }
 }
 
@@ -110,11 +254,14 @@ pub async fn send_phone_code(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(body): Json<SendPhoneCode>,
 ) -> Result<Json<Value>, ApiError> {
-    // 开关:后台「设置→门户」可关(关闭后前端隐藏手机号注册,接口一并拒绝)。
+    // 总开关与手机号渠道开关均须显式开启;缺省值全部为关闭。
+    if !registration_enabled(&state).await? {
+        return Err(ApiError::BadRequest("公开注册当前未开放".into()));
+    }
     let kv = storage::load_settings(&state.db, crate::settings::PORTAL_PREFIX)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    if kv.get(crate::settings::K_PORTAL_PHONE_REGISTER).map(|v| v != "true").unwrap_or(false) {
+    if kv.get(crate::settings::K_PORTAL_PHONE_REGISTER).map(|v| v != "true").unwrap_or(true) {
         return Err(ApiError::BadRequest("手机号注册未开放".into()));
     }
     let phone = body.phone.trim().to_string();
@@ -153,10 +300,12 @@ pub async fn send_phone_code(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     let gateway = crate::sms::load_gateway(&state.db).await;
-    if gateway.is_dev() {
+    if gateway.is_dev() && state.config().server.dev_mode {
         // 开发模式:验证码打日志并随响应回显(与邮箱开发模式一致),本地联调可用。
         tracing::warn!("[DEV] 手机验证码 {phone}: {code}");
         Ok(Json(json!({ "sent": false, "dev_code": code })))
+    } else if gateway.is_dev() {
+        Err(ApiError::BadRequest("短信服务未配置,请联系管理员".into()))
     } else {
         crate::sms::send(&state.http, &gateway, &phone, &code)
             .await
@@ -193,6 +342,9 @@ pub async fn register(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Register>,
 ) -> Result<Json<Value>, ApiError> {
+    if !registration_enabled(&state).await? {
+        return Err(ApiError::BadRequest("公开注册当前未开放".into()));
+    }
     if body.password.len() < 8 {
         return Err(ApiError::BadRequest("密码至少 8 位".into()));
     }
@@ -230,7 +382,7 @@ pub async fn register(
             let kv = storage::load_settings(&state.db, crate::settings::PORTAL_PREFIX)
                 .await
                 .map_err(|e| ApiError::Internal(e.to_string()))?;
-            if kv.get(crate::settings::K_PORTAL_PHONE_REGISTER).map(|v| v != "true").unwrap_or(false) {
+            if kv.get(crate::settings::K_PORTAL_PHONE_REGISTER).map(|v| v != "true").unwrap_or(true) {
                 return Err(ApiError::BadRequest("手机号注册未开放".into()));
             }
             verify_code(&state, "phone", phone, &body.code).await?;
@@ -470,6 +622,10 @@ pub async fn config(
         .get(crate::settings::K_PORTAL_REWARDS_ENABLED)
         .map(|v| v == "true")
         .unwrap_or(false);
+    let registration_enabled = kv
+        .get(crate::settings::K_PORTAL_REGISTRATION_ENABLED)
+        .map(|v| v == "true")
+        .unwrap_or(false);
     // 费用显示币种(仅影响展示单位,计价口径仍为 cost_usd)。
     let cfg = state.config();
     let currency = kv
@@ -482,6 +638,8 @@ pub async fn config(
         .unwrap_or(cfg.defaults.cny_rate);
     Ok(Json(json!({
         "rewards_enabled": rewards_enabled,
+        "registration_enabled": registration_enabled,
+        "github_oauth_enabled": cfg.github_oauth.ready(),
         "currency": currency,
         "cny_rate": cny_rate,
     })))
@@ -971,14 +1129,28 @@ pub async fn portal_plans(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    portal_user(&state, &headers)?;
+    let uid = portal_user(&state, &headers)?;
     let all = storage::list_plans(&state.db)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let data: Vec<serde_json::Value> = all
+    let allowed = allowed_plan_ids(&state, uid).await?;
+    let mut data: Vec<serde_json::Value> = all
         .into_iter()
-        .filter(|p| p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
+        .filter(|p| p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+            && allowed.as_ref().map(|ids| p.get("id").and_then(|v| v.as_str()).map(|id| ids.contains(id)).unwrap_or(false)).unwrap_or(true))
         .collect();
+    for p in &mut data {
+        let Some(id) = p.get("id").and_then(|v| v.as_str()) else { continue };
+        let count = storage::user_plan_purchase_count(&state.db, uid, id)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let price = p.get("price_cents").and_then(|v| v.as_i64()).unwrap_or(0);
+        let limit = p.get("purchase_limit").and_then(|v| v.as_i64()).unwrap_or(0);
+        let effective_limit = if price <= 0 { 1 } else { limit };
+        let reached = effective_limit > 0 && count >= effective_limit;
+        p["acquired_count"] = json!(count);
+        p["limit_reached"] = json!(reached);
+    }
     Ok(Json(json!({ "data": data })))
 }
 
@@ -1021,15 +1193,57 @@ pub struct MyOrdersQuery {
 }
 
 #[derive(serde::Deserialize)]
+pub struct TopupQuoteQuery {
+    pub amount_cents: i64,
+}
+
+/// GET /portal/topup —— 按量充值规则与快捷档位实时报价。
+pub async fn topup_options(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    portal_user(&state, &headers)?;
+    let cfg = state.config().topup.clone();
+    let presets: Vec<Value> = crate::topup::PRESET_AMOUNTS_CENTS
+        .iter()
+        .filter_map(|&cents| crate::topup::quote(&cfg, cents).ok())
+        .filter_map(|q| serde_json::to_value(q).ok())
+        .collect();
+    Ok(Json(json!({
+        "enabled": cfg.enabled,
+        "tokens_per_yuan": cfg.tokens_per_yuan,
+        "min_cents": cfg.min_cents,
+        "max_cents": cfg.max_cents,
+        "bonus_tiers": cfg.bonus_tiers.iter().map(|t| json!({"min_cents": t.min_cents, "bonus_bps": t.bonus_bps})).collect::<Vec<_>>(),
+        "presets": presets,
+    })))
+}
+
+/// GET /portal/topup/quote?amount_cents= —— 任意金额的权威报价。
+pub async fn topup_quote(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<TopupQuoteQuery>,
+) -> Result<Json<Value>, ApiError> {
+    portal_user(&state, &headers)?;
+    let quote = crate::topup::quote(&state.config().topup, q.amount_cents).map_err(ApiError::BadRequest)?;
+    serde_json::to_value(quote).map(Json).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+#[derive(serde::Deserialize)]
 pub struct PortalPaymentOrderBody {
-    /// 充值目标套餐(当前门户自助充值仅支持套餐;充主余额走管理员充值)。
-    pub plan_id: String,
+    /// 套餐充值:传 plan_id;按量充值:传 amount_cents。二者必须且只能传一个。
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    /// 按量充值金额(分)。tokens 由后端按 [topup] 配置计算,客户端不能指定。
+    #[serde(default)]
+    pub amount_cents: Option<i64>,
     #[serde(default)]
     pub remark: String,
 }
 
 /// POST /portal/payments/orders —— 门户自助充值下单(支付对接预留扩展点)。
-/// 金额/额度以套餐定义为准,前端不可传金额,防篡改。未接入渠道时统一回 501 语义的明确错误;
+/// 套餐额度以套餐定义为准;按量充值只接受金额,到账 tokens 由后端配置换算,前端不可传 tokens。未接入渠道时统一回 501 语义的明确错误;
 /// 接入后由 PaymentProvider 返回订单号与拉起支付凭据,套餐到账在渠道回调确认后执行。
 pub async fn create_payment_order(
     State(state): State<Arc<AppState>>,
@@ -1037,63 +1251,89 @@ pub async fn create_payment_order(
     axum::Json(body): axum::Json<PortalPaymentOrderBody>,
 ) -> Result<Json<Value>, ApiError> {
     let uid = portal_user(&state, &headers)?;
-    let plan = storage::list_plans(&state.db)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?
-        .into_iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(body.plan_id.trim()))
-        .ok_or_else(|| ApiError::BadRequest("套餐不存在".into()))?;
-    if !plan.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return Err(ApiError::BadRequest("该套餐已下架".into()));
+    let plan_id = body.plan_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if plan_id.is_some() == body.amount_cents.is_some() {
+        return Err(ApiError::BadRequest("plan_id 与 amount_cents 必须且只能传一个".into()));
     }
-    // 购买上限预检:同一用户累计获取该套餐的次数(含已过期)达到上限则下单即拒,
-    // 避免支付完成后才发现超限(发放回调处以 grant_plan_quota 的同规则兜底)。
-    let limit = plan.get("purchase_limit").and_then(|v| v.as_i64()).unwrap_or(0);
-    if limit > 0 {
-        let count = storage::user_plan_purchase_count(&state.db, uid, body.plan_id.trim())
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        if count >= limit {
-            return Err(ApiError::BadRequest(format!("已达到该套餐的购买上限({limit} 次)")));
-        }
-    }
-    let tokens = plan.get("token_quota").and_then(|v| v.as_i64()).unwrap_or(0);
-    let amount = plan.get("price_cents").and_then(|v| v.as_i64()).unwrap_or(0);
 
-    // 免费套餐(price_cents = 0)直接发放,不进支付渠道:渠道侧硬性要求金额 > 0,
-    // 硬走只会让用户收到一句看不懂的「下单金额必须大于 0」,还不如当场发放。
-    // note:购买上限在上面已预检,grant_plan_quota 的 enforce_limit 再兜一次底。
-    if amount <= 0 {
-        let bucket = storage::grant_plan_quota(&state.db, uid, body.plan_id.trim(), "free", true)
+    let (order_plan_id, tokens, amount, order_remark) = if let Some(plan_id) = plan_id {
+        let plan = storage::list_plans(&state.db)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("免费套餐发放失败:{e}")))?;
-        if let Some(u) = state.users.get(&uid) {
-            let mut buckets = u.buckets();
-            buckets.push(crate::state::PlanBucket {
-                id: bucket["id"].as_str().unwrap_or_default().to_string(),
-                plan_id: body.plan_id.trim().to_string(),
-                plan_name: bucket["plan_name"].as_str().unwrap_or_default().to_string(),
-                remaining_tokens: bucket["remaining_tokens"].as_i64().unwrap_or(0),
-                expires_at: bucket["expires_at"].as_i64().unwrap_or(0),
-                plan_quota: bucket["plan_quota"].as_i64().unwrap_or(0),
-                next_reset_at: bucket["next_reset_at"].as_i64().unwrap_or(0),
-                period_secs: bucket["period_secs"].as_i64().unwrap_or(0),
-                dirty: false,
-            });
-            buckets.sort_by_key(|b| b.expires_at);
-            if let Some(gid) = bucket["upgraded_group_id"].as_i64() {
-                u.user_group_id.store(gid, std::sync::atomic::Ordering::Relaxed);
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .into_iter()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(plan_id))
+            .ok_or_else(|| ApiError::BadRequest("套餐不存在".into()))?;
+        if !plan.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(ApiError::BadRequest("该套餐已下架".into()));
+        }
+        if let Some(ids) = allowed_plan_ids(&state, uid).await? {
+            if !ids.contains(plan_id) {
+                return Err(ApiError::BadRequest("该套餐不在当前用户组的可购范围内".into()));
             }
         }
-        return Ok(Json(json!({
-            "free": true,
-            "plan_id": body.plan_id.trim(),
-            "bucket": bucket,
-        })));
-    }
+        let limit = plan.get("purchase_limit").and_then(|v| v.as_i64()).unwrap_or(0);
+        let price = plan.get("price_cents").and_then(|v| v.as_i64()).unwrap_or(0);
+        // 免费套餐始终一次性;付费套餐继续遵守 purchase_limit。最终由存储层唯一 claim_key 兜底并发。
+        let effective_limit = if price <= 0 { 1 } else { limit };
+        if effective_limit > 0 {
+            let count = storage::user_plan_purchase_count(&state.db, uid, plan_id)
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            if count >= effective_limit {
+                return Err(ApiError::BadRequest(if price <= 0 {
+                    "该免费套餐每位用户仅可领取一次".into()
+                } else {
+                    format!("已达到该套餐的购买上限({effective_limit} 次)")
+                }));
+            }
+        }
+        let tokens = plan.get("token_quota").and_then(|v| v.as_i64()).unwrap_or(0);
+        if price <= 0 {
+            let bucket = storage::grant_plan_quota(&state.db, uid, plan_id, "free", true)
+                .await
+                .map_err(|e| ApiError::BadRequest(format!("免费套餐发放失败:{e}")))?;
+            if let Some(u) = state.users.get(&uid) {
+                let mut buckets = u.buckets();
+                buckets.push(crate::state::PlanBucket {
+                    id: bucket["id"].as_str().unwrap_or_default().to_string(),
+                    plan_id: plan_id.to_string(),
+                    plan_name: bucket["plan_name"].as_str().unwrap_or_default().to_string(),
+                    remaining_tokens: bucket["remaining_tokens"].as_i64().unwrap_or(0),
+                    expires_at: bucket["expires_at"].as_i64().unwrap_or(0),
+                    plan_quota: bucket["plan_quota"].as_i64().unwrap_or(0),
+                    next_reset_at: bucket["next_reset_at"].as_i64().unwrap_or(0),
+                    period_secs: bucket["period_secs"].as_i64().unwrap_or(0),
+                    dirty: false,
+                });
+                buckets.sort_by_key(|b| b.expires_at);
+                if let Some(gid) = bucket["upgraded_group_id"].as_i64() {
+                    u.user_group_id.store(gid, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            return Ok(Json(json!({
+                "free": true,
+                "plan_id": plan_id,
+                "bucket": bucket,
+            })));
+        }
+        let name = plan.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let remark = if body.remark.is_empty() { format!("门户自助充值套餐 {name}") } else { body.remark };
+        (Some(plan_id.to_string()), tokens, price, remark)
+    } else {
+        let cents = body.amount_cents.unwrap_or(0);
+        let quote = crate::topup::quote(&state.config().topup, cents).map_err(ApiError::BadRequest)?;
+        let remark = if body.remark.is_empty() {
+            format!("按量充值 ¥{:.2}(基础 {} + 赠送 {} tokens)", cents as f64 / 100.0, quote.base_tokens, quote.bonus_tokens)
+        } else { body.remark };
+        (None, quote.total_tokens, cents, remark)
+    };
 
     let cfg = state.config.load().payment.clone();
     let p = crate::payment::provider(&cfg);
+    // 支付尚未启用时直接拒绝，不落一条注定失败的订单;防止登录用户反复点击污染订单表。
+    if !cfg.enabled || crate::payment::normalize_provider(&cfg.provider) == "none" {
+        return Err(ApiError::NotImplemented("支付渠道未启用".into()));
+    }
 
     // ---- 先生成单号、先落库,最后才调渠道 ----
     // 用户付款后渠道回调可能先于任何前端请求到达;而渠道侧建好购买入口又无法撤销。
@@ -1103,7 +1343,7 @@ pub async fn create_payment_order(
         id: order_id.clone(),
         provider: p.name().to_string(),
         user_id: uid.to_string(),
-        plan_id: Some(body.plan_id.trim().to_string()),
+        plan_id: order_plan_id.clone(),
         tokens,
         amount_cents: amount,
         status: "pending".to_string(),
@@ -1119,10 +1359,10 @@ pub async fn create_payment_order(
         .create_order(crate::payment::PaymentOrderRequest {
             order_id: order_id.clone(),
             user_id: uid.to_string(),
-            plan_id: Some(body.plan_id.trim().to_string()),
+            plan_id: order_plan_id,
             tokens,
             amount_cents: amount,
-            remark: if body.remark.is_empty() { format!("门户自助充值套餐 {}", plan.get("name").and_then(|v| v.as_str()).unwrap_or("")) } else { body.remark },
+            remark: order_remark,
         })
         .await
     {

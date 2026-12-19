@@ -141,6 +141,18 @@ export interface PlanCard {
   price_cents: number; description: string | null;
   reset_period?: "none" | "daily" | "weekly" | "monthly";
   purchase_limit?: number;
+  acquired_count?: number;
+  limit_reached?: boolean;
+}
+
+export interface TopupQuote {
+  amount_cents: number; base_tokens: number; bonus_bps: number; bonus_tokens: number; total_tokens: number;
+}
+
+export interface TopupOptions {
+  enabled: boolean; tokens_per_yuan: number; min_cents: number; max_cents: number;
+  bonus_tiers: { min_cents: number; bonus_bps: number }[];
+  presets: TopupQuote[];
 }
 
 /** 门户「我的订单」一行。金额单位分,时间为秒级时间戳。 */
@@ -162,6 +174,12 @@ export const api = {
   createPaymentOrder: (plan_id: string): Promise<{
     free?: boolean; order_id?: string; status?: string; pay_url?: string | null;
   }> => req("/portal/api/payments/orders", { method: "POST", body: JSON.stringify({ plan_id }) }),
+  topupOptions: (): Promise<TopupOptions> => req("/portal/api/topup"),
+  topupQuote: (amount_cents: number): Promise<TopupQuote> =>
+    req(`/portal/api/topup/quote?amount_cents=${amount_cents}`),
+  createTopupOrder: (amount_cents: number): Promise<{
+    order_id?: string; status?: string; pay_url?: string | null; tokens?: number; amount_cents?: number;
+  }> => req("/portal/api/payments/orders", { method: "POST", body: JSON.stringify({ amount_cents }) }),
   /** 我的支付订单:支付成功但额度未到账时,用户靠这里的订单号找管理员核对。 */
   myOrders: (limit = 20): Promise<{ data: MyOrder[] }> =>
     req(`/portal/api/payments/orders?limit=${limit}`),
@@ -198,7 +216,7 @@ export const api = {
   rewards: (): Promise<RewardInfo> => req("/portal/api/rewards"),
   claimReward: (task_id: number, evidence?: string) =>
     req("/portal/api/rewards", { method: "POST", body: JSON.stringify({ task_id, evidence }) }),
-  config: (): Promise<{ rewards_enabled: boolean; currency?: "usd" | "cny"; cny_rate?: number }> => req("/portal/api/config"),
+  config: (): Promise<{ rewards_enabled: boolean; registration_enabled?: boolean; github_oauth_enabled?: boolean; currency?: "usd" | "cny"; cny_rate?: number }> => req("/portal/api/config"),
 };
 
 /** 费用展示格式化:按全局币种设置把 cost_usd 换算为展示值(cny 时乘汇率)。 */
