@@ -1,6 +1,6 @@
 # Relay · LLM API 转发网关
 
-> **单进程 Rust 二进制**。对外提供 OpenAI 兼容的 Chat / Responses / Embeddings 接口与 Anthropic Messages 接口，对内接入任意多家供应商——智能路由、协议互转、故障转移、语义缓存、计费管控、全链路追踪；自带**用户门户**与**运营后台**，默认零外部依赖。当前版本 **v0.9.0**。
+> **单进程 Rust 二进制**。对外提供 OpenAI 兼容的 Chat / Responses / Embeddings 接口与 Anthropic Messages 接口，对内接入任意多家供应商——智能路由、协议互转、故障转移、语义缓存、计费管控、全链路追踪；自带**用户门户**与**运营后台**，默认零外部依赖。当前版本 **v0.9.1**。
 
 主仓库与 Release：<https://github.com/stoneaigc/Relay>
 

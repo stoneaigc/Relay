@@ -49,6 +49,11 @@ pub struct UniLogin {
     pub password: String,
 }
 
+/// 配置管理员用户名是保留身份:密码错误时不得回退到同名门户用户。
+fn is_configured_admin_username(username: &str, cfg: &crate::config::AdminConfig) -> bool {
+    username == cfg.username && !cfg.username.trim().is_empty()
+}
+
 /// POST /api/auth/login —— 统一登录。
 /// 先比对配置管理员;未命中再走门户用户校验。失败统一 InvalidCredentials,
 /// 不区分「账号不存在 / 密码错误 / 是否管理员」,避免枚举探测。
@@ -71,16 +76,21 @@ pub async fn login(
     let username = body.username.trim();
 
     // ① 配置管理员(default.toml / RELAY_ADMIN__* / 后台改密后的 settings.admin.*)
-    let admin_hit = {
+    let reserved_admin_username = {
+        let cfg = state.config();
+        is_configured_admin_username(username, &cfg.admin)
+    };
+    if reserved_admin_username {
         let cfg = state.config();
         // 口令校验:后台改过密(argon2 哈希)优先;否则 env/config 明文。
         let pass_ok = match cfg.admin.password_hash.as_deref() {
             Some(hash) => crate::storage::verify_password(hash, &body.password).0,
             None => body.password == cfg.admin.password,
         };
-        username == cfg.admin.username && pass_ok
-    };
-    if admin_hit {
+        if !pass_ok {
+            fail(&state);
+            return Err(ApiError::InvalidCredentials);
+        }
         state.login_guard.clear(&ip_key);
         let token = crate::jwt::issue(&secret, username, "admin", ttl)?;
         return Ok(Json(serde_json::json!({ "role": "admin", "token": token })));
@@ -121,4 +131,17 @@ pub async fn login(
     state.login_guard.clear(&ip_key);
     let token = crate::jwt::issue(&secret, &id.to_string(), "portal", ttl)?;
     Ok(Json(serde_json::json!({ "role": "user", "token": token })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_admin_username_is_reserved_from_portal_fallback() {
+        let cfg = crate::config::AdminConfig::default();
+        assert!(is_configured_admin_username("admin", &cfg));
+        assert!(!is_configured_admin_username("normal-user", &cfg));
+        assert!(!is_configured_admin_username("Admin", &cfg));
+    }
 }

@@ -1,7 +1,7 @@
 # AGENTS.md — Relay 项目约定
 
 > 本文件供 DeepSeek Harness 及其他支持 `AGENTS.md` 的编码 Agent 自动加载（DSH 会读取从仓库根目录到工作目录的 `AGENTS.md` / `CLAUDE.md` 链）。
-> 它合并了此前在其他 Agent 平台沉淀的项目长期约定，已对照 2026-12-19 的 v0.9.0 代码逐条核对。
+> 它合并了此前在其他 Agent 平台沉淀的项目长期约定，已对照 2026-12-20 的 v0.9.1 代码逐条核对。
 > 更细的当前状态与待办见 `docs/progress.md`；逐轮历史记录见 `.workbuddy/memory/*.md`（本地记忆，已 gitignore）。
 
 ## 1. 项目概览
@@ -14,7 +14,7 @@
 
 ## 2. 构建、测试与验证
 
-- 后端全量：`cargo test --locked` —— 当前 331 项全部通过（lib 56 + bin 259 + integration 16，2026-12-19 实测）。
+- 后端全量：`cargo test --locked` —— 当前 332 项全部通过（lib 56 + bin 260 + integration 16，2026-12-20 实测）。
   本 crate 是 binary 优先：`src/lib.rs` 只暴露 `config` / `error` / `pricing` / `routing`，所以 `cargo test --lib` 只覆盖这四块；其余单测在 `--bin relay`。
 - 若本机 `relay.exe` 正在运行，`cargo test` 会因无法重新链接 `target/debug/relay.exe`（拒绝访问）而失败；用独立的 `CARGO_TARGET_DIR` 验证，或先停掉服务。不要为了跑测试去动用户正在运行的实例。
 - 前端：`cd frontend/admin && npm run build`、`cd frontend/portal && npm run build`（`tsc -b && vite build`）。
@@ -66,7 +66,7 @@
 ## 7. 文档与版本维护
 
 - 每次改动合入 `main` 后更新 `docs/progress.md`（当前阶段、已完成及证据、待办；只记当前状态与验收证据，不记流水账）。
-- 发布版本一致性：`Cargo.toml` 的 `version`、`Cargo.lock` 根包、`CHANGELOG.md`、git tag（`release.yml` 有 tag == Cargo.toml version 门禁，并已内置发布前 `cargo test --locked` job）、README 能力描述同步更新。当前 `Cargo.toml` / `CHANGELOG.md` 最新为 0.9.0（2026-12-19）；发布新版本时先 bump 版本与 CHANGELOG 再打新 tag，不要复用已有 tag。
+- 发布版本一致性：`Cargo.toml` 的 `version`、`Cargo.lock` 根包、`CHANGELOG.md`、git tag（`release.yml` 有 tag == Cargo.toml version 门禁，并已内置发布前 `cargo test --locked` job）、README 能力描述同步更新。当前 `Cargo.toml` / `CHANGELOG.md` 最新为 0.9.1（2026-12-20）；发布新版本时先 bump 版本与 CHANGELOG 再打新 tag，不要复用已有 tag。
 - 测试基线以 `docs/progress.md` 为准；改测试数量时同步更新其中「验证基线」。
 
 ## 8. 旧平台记忆（仅作历史参考）
